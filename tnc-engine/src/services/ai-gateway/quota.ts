@@ -1,7 +1,7 @@
 import { getSetting, setSetting } from '../../db/settings';
 import type { Env } from '../../env';
 import { newId, nowIso } from '../../http';
-import { WORKERS_AI_FREE_NEURONS_PER_DAY } from './pricing';
+import { TNC_WORKERS_AI_NEURON_CAP } from './pricing';
 import { AiQuotaPausedError } from './types';
 
 export function todayUtc(): string {
@@ -16,10 +16,12 @@ export function parseNumberSetting(raw: string | null | undefined, fallback: num
 }
 
 async function ensureQuotaRow(env: Env, day: string): Promise<void> {
-  const neuronLimit = parseNumberSetting(
-    await getSetting(env, 'workers_ai_daily_neuron_limit', String(WORKERS_AI_FREE_NEURONS_PER_DAY)),
-    WORKERS_AI_FREE_NEURONS_PER_DAY,
+  // Never allow TNC to reserve above the isolation cap (default 1500), even if misconfigured higher.
+  const configuredNeurons = parseNumberSetting(
+    await getSetting(env, 'workers_ai_daily_neuron_limit', String(TNC_WORKERS_AI_NEURON_CAP)),
+    TNC_WORKERS_AI_NEURON_CAP,
   );
+  const neuronLimit = Math.min(Math.max(0, configuredNeurons), TNC_WORKERS_AI_NEURON_CAP);
   const callsLimit = parseNumberSetting(await getSetting(env, 'ai_daily_limit', '200'), 200);
   // Critical: cost limit 0 must mean $0 (no paid spend), not fall back to 5.
   const costLimit = parseNumberSetting(await getSetting(env, 'ai_daily_cost_limit_usd', '0'), 0);

@@ -40,6 +40,11 @@ import { cleanupTestLane } from './services/cleanup-test';
 import { runCollection } from './services/collect';
 import { runPipeline } from './services/pipeline';
 import { publishArticle } from './services/publish';
+import {
+  loadRunBudget,
+  markCronPipelineStarted,
+  shouldSkipCronForIsolation,
+} from './services/resource-budget';
 import { runThreadsPublishJob } from './services/threads-job';
 import { deleteThreadsMedia, publishTextPost } from './threads';
 
@@ -588,6 +593,11 @@ export default {
             threadsTokenConfigured: Boolean(env.THREADS_ACCESS_TOKEN?.trim()),
             adminTokenConfigured: Boolean(env.ENGINE_ADMIN_TOKEN?.trim()),
             workersAiConfigured: Boolean(env.AI),
+            workersAiEnabled:
+              (await getSetting(env, 'provider_workers_ai_enabled', 'false')) === 'true',
+            freeOnlyMode: (await getSetting(env, 'free_only_mode', 'true')) !== 'false',
+            accountIsolationMode:
+              (await getSetting(env, 'account_isolation_mode', 'true')) !== 'false',
             database: Boolean(env.DB),
             queue: Boolean(env.JOB_QUEUE),
           }),
@@ -632,20 +642,28 @@ export default {
   },
 
   async queue(batch: MessageBatch<QueueJob>, env: Env): Promise<void> {
+    const budget = await loadRunBudget(env);
+    let processed = 0;
     for (const message of batch.messages) {
+      if (processed >= budget.queueJobsPerTick) {
+        // Leave remaining messages for a later invocation instead of bursting.
+        message.retry();
+        continue;
+      }
       try {
         const job = message.body;
         if (job.type === 'threads_publish') {
           await runThreadsPublishJob(env, job.articleId, job.socialPostId);
         } else if (job.type === 'retry_social') {
           const pending = await listRetryableSocial(env);
-          for (const item of pending) {
+          for (const item of pending.slice(0, budget.queueJobsPerTick)) {
             await runThreadsPublishJob(env, item.article_id, item.id);
           }
         } else if (job.type === 'collect_sources' || job.type === 'run_pipeline') {
           const mode = job.mode || ((await isPipelineTestMode(env)) ? 'test' : 'live');
           await runPipeline(env, mode);
         }
+        processed += 1;
         message.ack();
       } catch (error) {
         console.error('queue_job_failed', error);
@@ -675,16 +693,31 @@ export default {
       return;
     }
 
+    const isolation = await shouldSkipCronForIsolation(env);
+    if (isolation.skip) {
+      console.log(
+        JSON.stringify({
+          event: 'scheduled_isolation_skip',
+          cron: controller.cron,
+          reason: isolation.reason,
+          minIntervalSec: isolation.minIntervalSec,
+        }),
+      );
+      return;
+    }
+
     // Collection can run in test mode without master publish switch.
     // Live production publish requires scheduled + master both true.
     const mode: 'live' | 'test' = !testMode && scheduledOn && masterOn ? 'live' : 'test';
 
     ctx.waitUntil(
       (async () => {
+        await markCronPipelineStarted(env);
         await env.JOB_QUEUE.send({ type: 'run_pipeline', mode } satisfies QueueJob);
         await writeJobRun(env, 'scheduled_tick', 'queued_pipeline', {
           cron: controller.cron,
           mode,
+          isolationMinIntervalSec: isolation.minIntervalSec,
         });
       })(),
     );

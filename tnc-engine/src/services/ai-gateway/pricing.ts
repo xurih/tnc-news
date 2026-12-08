@@ -21,7 +21,10 @@ const WORKERS_AI_USD_PER_M: Record<string, { input: number; output: number }> = 
 
 /** $0.011 per 1,000 Neurons above free allocation. */
 export const WORKERS_AI_USD_PER_1K_NEURONS = 0.011;
-export const WORKERS_AI_FREE_NEURONS_PER_DAY = 10_000;
+/** Account free pool is 10k/day shared; TNC self-caps far below to protect other apps. */
+export const WORKERS_AI_ACCOUNT_FREE_NEURONS_PER_DAY = 10_000;
+/** Hard TNC-only backup ceiling when Workers AI is optionally enabled. */
+export const TNC_WORKERS_AI_NEURON_CAP = 1_500;
 
 export function estimateWorkersAiNeurons(
   model: string,

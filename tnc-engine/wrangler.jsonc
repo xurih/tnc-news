@@ -42,15 +42,17 @@
     "consumers": [
       {
         "queue": "tnc-engine-jobs",
-        "max_batch_size": 5,
-        "max_retries": 5,
+        // Keep batch/retries low so TNC queue work does not crowd other account workloads.
+        "max_batch_size": 2,
+        "max_retries": 2,
+        "max_concurrency": 2,
         "dead_letter_queue": "tnc-engine-jobs-dlq"
       }
     ]
   },
-  // Every 5 minutes; live auto-publish remains gated by auto_publish_master / scheduled_publish_enabled.
+  // Soft cadence; additional isolation gate inside scheduled() enforces >= 15 min between pipeline ticks.
   "triggers": {
-    "crons": ["*/5 * * * *"]
+    "crons": ["*/15 * * * *"]
   },
   "assets": {
     "directory": "./public",

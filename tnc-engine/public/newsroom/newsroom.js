@@ -254,10 +254,11 @@
     const providers = g.providers || [];
     viewEl.innerHTML = `<div class="card stack">
       <h3>AI 供應商 Gateway</h3>
-      <p class="muted">預設 FREE_ONLY_MODE：優先 Workers AI 免費 Neurons，額度用完暫停編輯並保留佇列，禁止自動產生付費費用。不得以多帳號／多 Key 規避限制。</p>
+      <p class="muted">帳號隔離：預設停用 Workers AI，優先獨立免費商業條款 API。Workers AI 僅備援且 TNC 硬上限 1,500 Neurons／日。FREE_ONLY；額度用盡保留佇列、禁止自動付費。不得修改其他專案或共用帳號設定。</p>
       <div class="grid">
         <div class="card"><h3>FREE_ONLY</h3><div class="value">${g.freeOnlyMode ? 'ON' : 'OFF'}</div></div>
-        <div class="card"><h3>Neurons 剩餘</h3><div class="value" style="font-size:1rem">${Number(q.neuronsRemaining || 0).toFixed(1)} / ${q.neuronsLimit || 0}</div></div>
+        <div class="card"><h3>隔離／備援</h3><div class="value" style="font-size:.9rem">${(g.isolation && g.isolation.accountIsolationMode) ? 'ON' : 'OFF'} · WAI ${(g.isolation && g.isolation.workersAiBackupOnly) ? 'backup' : '—'}</div></div>
+        <div class="card"><h3>Neurons 剩餘</h3><div class="value" style="font-size:1rem">${Number(q.neuronsRemaining || 0).toFixed(1)} / ${Math.min(Number(q.neuronsLimit || 0), 1500)}</div></div>
         <div class="card"><h3>今日 Token</h3><div class="value" style="font-size:1rem">${(t.promptTokens || 0) + (t.completionTokens || 0)}</div></div>
         <div class="card"><h3>今日成本</h3><div class="value" style="font-size:1rem">$${(t.costUsd || 0).toFixed(4)}</div></div>
         <div class="card"><h3>成功率</h3><div class="value">${t.successRate || 0}%</div></div>
@@ -271,7 +272,7 @@
       </div>
       <div class="field"><label>主要模型</label><input id="ai-model" value="${esc(g.primaryModel || '')}" /></div>
       <div class="field"><label>Fallback 模型（Workers AI）</label><input id="ai-fallback" value="${esc(g.fallbackModel || '')}" /></div>
-      <div class="field"><label>每日 Neurons 上限</label><input id="ai-neuron-limit" type="number" value="${esc(q.neuronsLimit ?? 10000)}" /></div>
+      <div class="field"><label>TNC Workers AI Neurons 上限（硬頂 1500）</label><input id="ai-neuron-limit" type="number" max="1500" value="${esc(Math.min(Number(q.neuronsLimit ?? 1500), 1500))}" /></div>
       <div class="field"><label>每日呼叫上限</label><input id="ai-call-limit" type="number" value="${esc(q.callsLimit ?? 200)}" /></div>
       <div class="field"><label>每日成本上限 USD（0＝禁止付費）</label><input id="ai-cost-limit" type="number" step="0.01" value="${esc(q.costLimitUsd ?? 0)}" /></div>
       <label><input type="checkbox" id="free-only" ${g.freeOnlyMode ? 'checked' : ''}/> FREE_ONLY_MODE</label>

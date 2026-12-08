@@ -267,9 +267,13 @@ export async function listEnabledSources(env: Env): Promise<SourceRow[]> {
   return res.results ?? [];
 }
 
-export async function collectFromSource(_env: Env, source: SourceRow): Promise<CollectedItem[]> {
+export async function collectFromSource(
+  _env: Env,
+  source: SourceRow,
+  retryOverride?: number,
+): Promise<CollectedItem[]> {
   const kind = (source.kind || 'rss').toLowerCase();
-  const retries = Math.max(1, source.retry_max || 3);
+  const retries = Math.max(1, retryOverride ?? source.retry_max ?? 2);
   return withRetry(async () => {
     if (kind === 'rss') return collectRss(source);
     if (kind === 'twse') return collectTwse(source);
@@ -443,11 +447,14 @@ async function mapPool<T, R>(
 export async function runCollection(
   env: Env,
   mode: 'live' | 'test',
-  opts: { allDue?: boolean; sourceLimit?: number } = {},
+  opts: { allDue?: boolean; sourceLimit?: number; concurrency?: number; retryMax?: number } = {},
 ): Promise<{ sources: number; inserted: number; deduped: number; merged: number; errors: string[] }> {
+  // Isolation defaults: small batches so shared-account Workers/D1 are not flooded.
+  const sourceLimit = Math.min(opts.sourceLimit ?? 4, 8);
+  const concurrency = Math.min(opts.concurrency ?? 1, 2);
   const sources = opts.allDue
-    ? await listDueSources(env, opts.sourceLimit ?? 40)
-    : await listDueSources(env, opts.sourceLimit ?? 12);
+    ? await listDueSources(env, sourceLimit)
+    : await listDueSources(env, sourceLimit);
 
   let inserted = 0;
   let deduped = 0;
@@ -455,10 +462,9 @@ export async function runCollection(
   const errors: string[] = [];
   const metricPrefix = mode === 'test' ? 'test_' : '';
 
-  // Global concurrency cap; each source still max_concurrency=1 by default.
-  const outcomes = await mapPool(sources, 3, async (source) => {
+  const outcomes = await mapPool(sources, concurrency, async (source) => {
     try {
-      const items = await collectFromSource(env, source);
+      const items = await collectFromSource(env, source, opts.retryMax);
       const result = await ingestCollectedItems(env, items, { isTest: mode === 'test' });
       await markSourceResult(env, source, true);
       return { ok: true as const, result, sourceId: source.id };

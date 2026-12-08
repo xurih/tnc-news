@@ -83,6 +83,11 @@ export interface AiGatewayStatus {
     successRate: number;
   };
   providers: ProviderHealth[];
+  isolation?: {
+    workersAiBackupOnly: boolean;
+    tncWorkersAiNeuronCap: number;
+    accountIsolationMode: boolean;
+  };
 }
 
 export class AiQuotaPausedError extends Error {

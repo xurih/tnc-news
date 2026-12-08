@@ -8,6 +8,7 @@ import { AiQuotaPausedError, editStoryWithAi } from './ai-edit';
 import { runCollection } from './collect';
 import { resolveCoverImage } from './media';
 import { publishArticle } from './publish';
+import { d1BudgetExceeded, loadRunBudget, trackD1 } from './resource-budget';
 import { attachToEvent } from './verify';
 import { isStale } from '../util/time';
 
@@ -82,27 +83,42 @@ export async function runPipeline(
   };
 
   try {
-    const collect = await runCollection(env, mode, { allDue: true, sourceLimit: mode === 'test' ? 40 : 12 });
+    const budget = await loadRunBudget(env);
+    const collect = await runCollection(env, mode, {
+      allDue: true,
+      sourceLimit: budget.collectSourcesPerTick,
+      concurrency: budget.collectConcurrency,
+      retryMax: budget.collectRetryMax,
+    });
     stats.collected = collect.inserted;
     stats.deduped = collect.deduped;
     stats.merged = collect.merged;
+    trackD1(budget, 20 + collect.sources * 3);
 
     const maxAgeHours = Number(await getSetting(env, 'max_article_age_hours', '36')) || 36;
     const minSources = Number(await getSetting(env, 'min_sources_for_verify', '2')) || 2;
 
-    // Only process items in the same isolation lane.
+    // Only process items in the same isolation lane; hard-cap items per run.
     const pending = await env.DB.prepare(
       `SELECT * FROM source_items
        WHERE status IN ('new', 'awaiting_ai') AND is_test = ?
        ORDER BY CASE status WHEN 'awaiting_ai' THEN 0 ELSE 1 END,
                 COALESCE(published_at, fetched_at) DESC
-       LIMIT 24`,
+       LIMIT ?`,
     )
-      .bind(mode === 'test' ? 1 : 0)
+      .bind(mode === 'test' ? 1 : 0, budget.pipelineItemsPerRun)
       .all<SourceItemRow>();
+    trackD1(budget, 1);
 
     for (const item of pending.results ?? []) {
       try {
+        if (d1BudgetExceeded(budget)) {
+          await writeJobRun(env, 'pipeline_d1_budget', 'paused', {
+            d1Used: budget.d1Used,
+            limit: budget.d1StatementsSoftLimit,
+          });
+          break;
+        }
         // Never treat stale source timestamps as breaking news.
         if (item.published_at && isStale(item.published_at, maxAgeHours)) {
           stats.staleSkipped += 1;
