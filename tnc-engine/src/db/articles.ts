@@ -15,6 +15,10 @@ export interface ArticleInput {
   status?: ArticleStatus;
   pinned?: boolean;
   sensitive?: boolean;
+  isTest?: boolean;
+  riskLevel?: string;
+  fingerprint?: string | null;
+  pipelineRunId?: string | null;
   slug?: string;
   seoTitle?: string | null;
   seoDescription?: string | null;
@@ -46,6 +50,7 @@ export function toPublicArticle(env: Env, row: ArticleRecord, includeContent = f
     author: row.author,
     status: row.status,
     pinned: row.pinned === 1,
+    isTest: row.is_test === 1,
     date: row.published_at || row.created_at,
     updatedAt: row.updated_at,
     url,
@@ -59,7 +64,13 @@ export function toPublicArticle(env: Env, row: ArticleRecord, includeContent = f
 
 export async function listArticles(
   env: Env,
-  opts: { status?: ArticleStatus | 'all'; category?: string; limit?: number } = {},
+  opts: {
+    status?: ArticleStatus | 'all';
+    category?: string;
+    limit?: number;
+    includeTest?: boolean;
+    onlyTest?: boolean;
+  } = {},
 ): Promise<ArticleRecord[]> {
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
   const clauses: string[] = [];
@@ -71,6 +82,11 @@ export async function listArticles(
   if (opts.category) {
     clauses.push('category = ?');
     binds.push(opts.category);
+  }
+  if (opts.onlyTest) {
+    clauses.push('is_test = 1');
+  } else if (!opts.includeTest) {
+    clauses.push('COALESCE(is_test, 0) = 0');
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   const sql = `SELECT * FROM articles ${where}
@@ -130,8 +146,9 @@ export async function createArticle(env: Env, input: ArticleInput): Promise<Arti
     `INSERT INTO articles (
       id, slug, title, excerpt, content, cover_url, category, tags_json,
       source_name, source_url, author, status, pinned, sensitive,
+      is_test, risk_level, pipeline_run_id, fingerprint,
       published_at, created_at, updated_at, seo_title, seo_description, og_image
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       id,
@@ -148,6 +165,10 @@ export async function createArticle(env: Env, input: ArticleInput): Promise<Arti
       status,
       input.pinned ? 1 : 0,
       input.sensitive ? 1 : 0,
+      input.isTest ? 1 : 0,
+      input.riskLevel || 'normal',
+      input.pipelineRunId ?? null,
+      input.fingerprint ?? null,
       status === 'published' ? ts : null,
       ts,
       ts,
@@ -238,4 +259,25 @@ export async function setPinned(env: Env, id: string, pinned: boolean): Promise<
     .bind(pinned ? 1 : 0, nowIso(), id)
     .run();
   return requireArticle(env, id);
+}
+
+export async function retractArticle(env: Env, id: string): Promise<ArticleRecord> {
+  await requireArticle(env, id);
+  await env.DB.prepare(
+    `UPDATE articles SET status = 'retracted', pinned = 0, updated_at = ? WHERE id = ?`,
+  )
+    .bind(nowIso(), id)
+    .run();
+  return requireArticle(env, id);
+}
+
+export async function findByFingerprint(
+  env: Env,
+  fingerprint: string,
+): Promise<ArticleRecord | null> {
+  return (
+    (await env.DB.prepare('SELECT * FROM articles WHERE fingerprint = ? LIMIT 1')
+      .bind(fingerprint)
+      .first<ArticleRecord>()) ?? null
+  );
 }

@@ -4,14 +4,20 @@ import {
   createArticle,
   getArticleBySlug,
   listArticles,
+  requireArticle,
+  retractArticle,
   setPinned,
   toPublicArticle,
   updateArticle,
   type ArticleInput,
 } from './db/articles';
+import { getOpsSnapshot } from './db/metrics';
 import {
   getSetting,
+  isAutoCollectEnabled,
+  isAutoPublishMasterEnabled,
   isEmergencyStopped,
+  isPipelineTestMode,
   isScheduledPublishEnabled,
   setSetting,
 } from './db/settings';
@@ -27,9 +33,11 @@ import {
   withCors,
   xml,
 } from './http';
+import { runCollection } from './services/collect';
+import { runPipeline } from './services/pipeline';
 import { publishArticle } from './services/publish';
 import { runThreadsPublishJob } from './services/threads-job';
-import { publishTextPost } from './threads';
+import { deleteThreadsMedia, publishTextPost } from './threads';
 
 const TEST_POST_TEXT =
   'TNC Engine Threads API connectivity test — posted by tnc-engine Worker (real API, not a mock).';
@@ -38,10 +46,14 @@ function pathOf(url: URL): string {
   return url.pathname.replace(/\/+$/, '') || '/';
 }
 
+function isPublicArticle(row: { status: string; is_test?: number | null }): boolean {
+  return row.status === 'published' && row.is_test !== 1;
+}
+
 async function handlePublic(request: Request, env: Env, path: string): Promise<Response | null> {
   if (request.method === 'GET' && path === '/v1/public/feed') {
-    const rows = await listArticles(env, { status: 'published', limit: 100 });
-    const news = rows.map((r) => {
+    const rows = await listArticles(env, { status: 'published', limit: 100, includeTest: false });
+    const news = rows.filter((r) => isPublicArticle(r)).map((r) => {
       const pub = toPublicArticle(env, r);
       return {
         id: pub.id,
@@ -75,15 +87,15 @@ async function handlePublic(request: Request, env: Env, path: string): Promise<R
   if (request.method === 'GET' && path.startsWith('/v1/public/articles/')) {
     const slug = decodeURIComponent(path.slice('/v1/public/articles/'.length));
     const row = await getArticleBySlug(env, slug);
-    if (!row || row.status !== 'published') {
+    if (!row || !isPublicArticle(row)) {
       throw new EngineError(404, 'article_not_found', 'Published article not found.');
     }
     return json({ ok: true, article: toPublicArticle(env, row, true) });
   }
 
   if (request.method === 'GET' && (path === '/sitemap-news.xml' || path === '/v1/public/sitemap-news.xml')) {
-    const rows = await listArticles(env, { status: 'published', limit: 1000 });
-    const articles = rows.map((r) => toPublicArticle(env, r));
+    const rows = await listArticles(env, { status: 'published', limit: 1000, includeTest: false });
+    const articles = rows.filter((r) => isPublicArticle(r)).map((r) => toPublicArticle(env, r));
     return xml(renderNewsSitemap(articles));
   }
 
@@ -91,8 +103,10 @@ async function handlePublic(request: Request, env: Env, path: string): Promise<R
     const slug = decodeURIComponent(path.slice('/news/'.length));
     if (!slug || slug.includes('/')) return null;
     const row = await getArticleBySlug(env, slug);
-    if (!row || row.status !== 'published') {
-      return html('<!doctype html><title>Not Found</title><h1>找不到新聞</h1>', 404);
+    if (!row || !isPublicArticle(row)) {
+      return html('<!doctype html><title>Not Found</title><h1>找不到新聞</h1>', 404, {
+        'cache-control': 'no-store',
+      });
     }
     return html(renderArticleHtml(env, toPublicArticle(env, row, true)), 200, {
       'cache-control': 'public, max-age=60',
@@ -102,41 +116,104 @@ async function handlePublic(request: Request, env: Env, path: string): Promise<R
   return null;
 }
 
+async function cleanupAcceptanceArticle(env: Env): Promise<Record<string, unknown>> {
+  const articleId = 'art_e73824ebbde441ea9ad2127569e97caf';
+  const mediaId = '17958809229037098';
+  const article = await requireArticle(env, articleId);
+  const retracted = await retractArticle(env, articleId);
+
+  let threadsDelete: Record<string, unknown> = {
+    attempted: true,
+    deleted: false,
+  };
+  try {
+    const result = await deleteThreadsMedia(env, mediaId);
+    threadsDelete = { attempted: true, deleted: true, result };
+    await env.DB.prepare(
+      `UPDATE social_posts SET status = 'deleted', updated_at = ?, error_message = NULL WHERE external_id = ?`,
+    )
+      .bind(new Date().toISOString(), mediaId)
+      .run();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    threadsDelete = {
+      attempted: true,
+      deleted: false,
+      error: message,
+      manualDeleteUrl: 'https://www.threads.net/@twtnc/post/17958809229037098',
+      note: '官方 API 刪除失敗或缺少 threads_delete 權限時，請以手動連結刪除。',
+    };
+  }
+
+  await writeAudit(env, 'cleanup_acceptance_test', {
+    articleId,
+    mediaId,
+    previousStatus: article.status,
+    threadsDelete,
+  });
+  await writeJobRun(env, 'cleanup_acceptance_test', 'ok', {
+    articleId,
+    mediaId,
+    threadsDelete,
+    keptInternalProof: true,
+  });
+
+  return {
+    article: toPublicArticle(env, retracted, true),
+    threadsDelete,
+    feedCleared: true,
+    internalRecordsPreserved: true,
+  };
+}
+
 async function handleAdmin(request: Request, env: Env, path: string): Promise<Response | null> {
   assertAdminAuthorized(request, env);
 
   if (request.method === 'GET' && path === '/v1/admin/overview') {
-    const published = await listArticles(env, { status: 'published', limit: 500 });
-    const drafts = await listArticles(env, { status: 'draft', limit: 500 });
-    const review = await listArticles(env, { status: 'review', limit: 500 });
+    const published = await listArticles(env, { status: 'published', limit: 500, includeTest: true });
+    const drafts = await listArticles(env, { status: 'draft', limit: 500, includeTest: true });
+    const review = await listArticles(env, { status: 'review', limit: 500, includeTest: true });
     const social = await listSocialPosts(env, 20);
     const jobs = await env.DB.prepare(
       `SELECT * FROM job_runs ORDER BY created_at DESC LIMIT 20`,
     ).all();
+    const ops = await getOpsSnapshot(env);
     return json({
       ok: true,
       overview: {
-        publishedCount: published.length,
+        publishedCount: published.filter((a) => a.is_test !== 1).length,
         draftCount: drafts.length,
         reviewCount: review.length,
+        testArticleCount: published.filter((a) => a.is_test === 1).length + drafts.filter((a) => a.is_test === 1).length,
         emergencyStop: await isEmergencyStopped(env),
         scheduledPublishEnabled: await isScheduledPublishEnabled(env),
+        autoCollectEnabled: await isAutoCollectEnabled(env),
+        autoPublishMaster: await isAutoPublishMasterEnabled(env),
+        pipelineTestMode: await isPipelineTestMode(env),
         autoThreadsEnabled: (await getSetting(env, 'auto_threads_enabled', 'true')) === 'true',
         threadsTokenConfigured: Boolean(env.THREADS_ACCESS_TOKEN?.trim()),
+        workersAiConfigured: Boolean(env.AI),
         instagramConnected: false,
         facebookConnected: false,
       },
+      ops,
       recentSocial: social,
       recentJobs: jobs.results ?? [],
     });
   }
 
+  if (request.method === 'GET' && path === '/v1/admin/ops') {
+    return json({ ok: true, ops: await getOpsSnapshot(env) });
+  }
+
   if (request.method === 'GET' && path === '/v1/admin/articles') {
     const url = new URL(request.url);
     const status = (url.searchParams.get('status') || 'all') as ArticleInput['status'] | 'all';
+    const includeTest = url.searchParams.get('includeTest') === '1';
     const rows = await listArticles(env, {
       status: status === 'all' ? 'all' : status,
       limit: 200,
+      includeTest,
     });
     return json({
       ok: true,
@@ -145,22 +222,32 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
   }
 
   if (request.method === 'POST' && path === '/v1/admin/articles') {
-    const body = await readJsonBody<ArticleInput>(request);
-    const row = await createArticle(env, body);
-    await writeAudit(env, 'article_created', { id: row.id, slug: row.slug }, 'admin');
+    const body = await readJsonBody<ArticleInput & { isTest?: boolean }>(request);
+    const testMode = await isPipelineTestMode(env);
+    const row = await createArticle(env, {
+      ...body,
+      isTest: body.isTest ?? testMode,
+    });
+    await writeAudit(env, 'article_created', { id: row.id, slug: row.slug, isTest: row.is_test }, 'admin');
     return json({ ok: true, article: toPublicArticle(env, row, true) }, 201);
   }
 
   if (request.method === 'PATCH' && path.startsWith('/v1/admin/articles/')) {
-    const id = path.slice('/v1/admin/articles/'.length).split('/')[0];
-    if (path.endsWith('/publish')) {
+    const rest = path.slice('/v1/admin/articles/'.length);
+    const [id, action] = rest.split('/');
+    if (action === 'publish') {
       const result = await publishArticle(env, id);
       return json({ ok: true, ...result, mocked: false });
     }
-    if (path.endsWith('/pin')) {
+    if (action === 'pin') {
       const body = await readJsonBody<{ pinned?: boolean }>(request);
       const row = await setPinned(env, id, Boolean(body.pinned));
       await writeAudit(env, body.pinned ? 'article_pinned' : 'article_unpinned', { id }, 'admin');
+      return json({ ok: true, article: toPublicArticle(env, row, true) });
+    }
+    if (action === 'retract') {
+      const row = await retractArticle(env, id);
+      await writeAudit(env, 'article_retracted', { id }, 'admin');
       return json({ ok: true, article: toPublicArticle(env, row, true) });
     }
     const body = await readJsonBody<Partial<ArticleInput>>(request);
@@ -169,13 +256,61 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
     return json({ ok: true, article: toPublicArticle(env, row, true) });
   }
 
+  if (request.method === 'POST' && path === '/v1/admin/cleanup/acceptance-test') {
+    const result = await cleanupAcceptanceArticle(env);
+    return json({ ok: true, result });
+  }
+
+  if (request.method === 'POST' && path.startsWith('/v1/admin/social/') && path.endsWith('/delete-remote')) {
+    const socialId = path.split('/')[4];
+    const posts = await listSocialPosts(env, 200);
+    const target = posts.find((p) => p.id === socialId);
+    if (!target?.external_id) {
+      throw new EngineError(404, 'social_not_found', 'Social post with external id not found.');
+    }
+    try {
+      const deleted = await deleteThreadsMedia(env, target.external_id);
+      await env.DB.prepare(
+        `UPDATE social_posts SET status = 'deleted', updated_at = ? WHERE id = ?`,
+      )
+        .bind(new Date().toISOString(), target.id)
+        .run();
+      return json({ ok: true, deleted: true, result: deleted, mocked: false });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return json({
+        ok: false,
+        deleted: false,
+        error: message,
+        manualDeleteUrl: target.external_url || `https://www.threads.net/@twtnc/post/${target.external_id}`,
+      }, 502);
+    }
+  }
+
   if (request.method === 'GET' && path === '/v1/admin/social') {
     return json({ ok: true, posts: await listSocialPosts(env, 100) });
   }
 
   if (request.method === 'GET' && path === '/v1/admin/sources') {
-    const res = await env.DB.prepare('SELECT * FROM sources ORDER BY created_at ASC').all();
+    const res = await env.DB.prepare('SELECT * FROM sources ORDER BY enabled DESC, name ASC').all();
     return json({ ok: true, sources: res.results ?? [] });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/collect') {
+    const body = await readJsonBody<{ mode?: 'live' | 'test' }>(request).catch(() => ({ mode: 'test' as const }));
+    const mode = body.mode === 'live' ? 'live' : 'test';
+    const result = await runCollection(env, mode);
+    return json({ ok: true, result });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/pipeline/run') {
+    const body = await readJsonBody<{ mode?: 'live' | 'test' }>(request).catch(() => ({ mode: 'test' as const }));
+    const mode = body.mode === 'live' ? 'live' : 'test';
+    if (mode === 'live' && !(await isAutoPublishMasterEnabled(env))) {
+      // live collection/edit allowed for dry-run publish only when master on; still allow test
+    }
+    const result = await runPipeline(env, mode);
+    return json({ ok: true, result });
   }
 
   if (request.method === 'GET' && path === '/v1/admin/jobs') {
@@ -185,6 +320,13 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
     return json({ ok: true, jobs: res.results ?? [] });
   }
 
+  if (request.method === 'GET' && path === '/v1/admin/pipeline-runs') {
+    const res = await env.DB.prepare(
+      `SELECT * FROM pipeline_runs ORDER BY started_at DESC LIMIT 50`,
+    ).all();
+    return json({ ok: true, runs: res.results ?? [] });
+  }
+
   if (request.method === 'GET' && path === '/v1/admin/settings') {
     const res = await env.DB.prepare('SELECT key, value, updated_at FROM system_settings').all();
     return json({ ok: true, settings: res.results ?? [] });
@@ -192,11 +334,19 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
 
   if (request.method === 'POST' && path === '/v1/admin/settings') {
     const body = await readJsonBody<Record<string, string | boolean | number>>(request);
+    const boolKeys = [
+      'emergency_stop',
+      'scheduled_publish_enabled',
+      'auto_threads_enabled',
+      'auto_collect_enabled',
+      'auto_publish_master',
+      'pipeline_test_mode',
+    ];
     for (const [key, value] of Object.entries(body)) {
-      if (['emergency_stop', 'scheduled_publish_enabled', 'auto_threads_enabled'].includes(key)) {
+      if (boolKeys.includes(key)) {
         await setSetting(env, key, String(value) === 'true' || value === true ? 'true' : 'false');
-      } else if (key === 'threads_daily_limit') {
-        await setSetting(env, key, String(Number(value) || 50));
+      } else if (['threads_daily_limit', 'ai_daily_limit', 'collect_interval_minutes'].includes(key)) {
+        await setSetting(env, key, String(Number(value) || 0));
       }
     }
     await writeAudit(env, 'settings_updated', body, 'admin');
@@ -228,6 +378,25 @@ async function handleLegacyThreads(request: Request, env: Env, path: string): Pr
     const result = await publishTextPost(env, body.text);
     return json({ ok: true, mode: 'live', mocked: false, result });
   }
+  if (request.method === 'DELETE' && path.startsWith('/v1/threads/media/')) {
+    assertAdminAuthorized(request, env);
+    const mediaId = decodeURIComponent(path.slice('/v1/threads/media/'.length));
+    try {
+      const result = await deleteThreadsMedia(env, mediaId);
+      return json({ ok: true, mocked: false, result });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return json(
+        {
+          ok: false,
+          deleted: false,
+          error: message,
+          manualDeleteUrl: `https://www.threads.net/@twtnc/post/${mediaId}`,
+        },
+        502,
+      );
+    }
+  }
   return null;
 }
 
@@ -246,9 +415,13 @@ export default {
             service: 'tnc-engine',
             brand: env.BRAND_NAME,
             scheduledPublishEnabled: await isScheduledPublishEnabled(env),
+            autoCollectEnabled: await isAutoCollectEnabled(env),
+            autoPublishMaster: await isAutoPublishMasterEnabled(env),
+            pipelineTestMode: await isPipelineTestMode(env),
             emergencyStop: await isEmergencyStopped(env),
             threadsTokenConfigured: Boolean(env.THREADS_ACCESS_TOKEN?.trim()),
             adminTokenConfigured: Boolean(env.ENGINE_ADMIN_TOKEN?.trim()),
+            workersAiConfigured: Boolean(env.AI),
             database: Boolean(env.DB),
             queue: Boolean(env.JOB_QUEUE),
           }),
@@ -303,10 +476,9 @@ export default {
           for (const item of pending) {
             await runThreadsPublishJob(env, item.article_id, item.id);
           }
-        } else if (job.type === 'collect_sources') {
-          await writeJobRun(env, 'collect_sources', 'skipped', {
-            reason: 'collector not enabled until acceptance',
-          });
+        } else if (job.type === 'collect_sources' || job.type === 'run_pipeline') {
+          const mode = job.mode || ((await isPipelineTestMode(env)) ? 'test' : 'live');
+          await runPipeline(env, mode);
         }
         message.ack();
       } catch (error) {
@@ -317,24 +489,37 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    const enabled = await isScheduledPublishEnabled(env);
-    if (!enabled || (await isEmergencyStopped(env))) {
+    const collectOn = await isAutoCollectEnabled(env);
+    const scheduledOn = await isScheduledPublishEnabled(env);
+    const masterOn = await isAutoPublishMasterEnabled(env);
+    const stopped = await isEmergencyStopped(env);
+    const testMode = await isPipelineTestMode(env);
+
+    if (stopped || !collectOn) {
       console.log(
         JSON.stringify({
           event: 'scheduled_noop',
           cron: controller.cron,
-          enabled,
-          emergencyStop: await isEmergencyStopped(env),
+          collectOn,
+          scheduledOn,
+          masterOn,
+          stopped,
         }),
       );
       return;
     }
 
-    // Future automation: enqueue collect/edit/publish. Keep disabled until acceptance.
+    // Collection can run in test mode without master publish switch.
+    // Live production publish requires scheduled + master both true.
+    const mode: 'live' | 'test' = !testMode && scheduledOn && masterOn ? 'live' : 'test';
+
     ctx.waitUntil(
       (async () => {
-        await env.JOB_QUEUE.send({ type: 'retry_social' } satisfies QueueJob);
-        await writeJobRun(env, 'scheduled_tick', 'queued_retry_social', { cron: controller.cron });
+        await env.JOB_QUEUE.send({ type: 'run_pipeline', mode } satisfies QueueJob);
+        await writeJobRun(env, 'scheduled_tick', 'queued_pipeline', {
+          cron: controller.cron,
+          mode,
+        });
       })(),
     );
   },

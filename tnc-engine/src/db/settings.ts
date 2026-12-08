@@ -28,3 +28,15 @@ export async function isScheduledPublishEnabled(env: Env): Promise<boolean> {
 export async function isAutoThreadsEnabled(env: Env): Promise<boolean> {
   return (await getSetting(env, 'auto_threads_enabled', 'true')) === 'true';
 }
+
+export async function isAutoCollectEnabled(env: Env): Promise<boolean> {
+  return (await getSetting(env, 'auto_collect_enabled', 'false')) === 'true';
+}
+
+export async function isAutoPublishMasterEnabled(env: Env): Promise<boolean> {
+  return (await getSetting(env, 'auto_publish_master', 'false')) === 'true';
+}
+
+export async function isPipelineTestMode(env: Env): Promise<boolean> {
+  return (await getSetting(env, 'pipeline_test_mode', 'true')) === 'true';
+}

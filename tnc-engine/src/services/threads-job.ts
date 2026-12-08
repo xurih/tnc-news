@@ -1,5 +1,6 @@
 import { writeJobRun } from '../db/audit';
 import { getArticleById, toPublicArticle } from '../db/articles';
+import { bumpMetric } from '../db/metrics';
 import { getSocialPost, markSocialFailed, markSocialPosted } from '../db/social';
 import { isEmergencyStopped } from '../db/settings';
 import { EngineError, type Env } from '../env';
@@ -46,6 +47,7 @@ export async function runThreadsPublishJob(
     const externalUrl = `https://www.threads.net/@twtnc/post/${result.mediaId}`;
     await markSocialPosted(env, socialPostId, result.mediaId, externalUrl, text);
     await bumpThreadsQuota(env);
+    await bumpMetric(env, 'threads_posted', 1);
     await writeJobRun(env, 'threads_publish', 'posted', {
       articleId,
       mediaId: result.mediaId,

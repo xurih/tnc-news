@@ -37,6 +37,10 @@ export interface ArticleRecord {
   status: ArticleStatus;
   pinned: number;
   sensitive: number;
+  is_test?: number;
+  risk_level?: string;
+  pipeline_run_id?: string | null;
+  fingerprint?: string | null;
   published_at: string | null;
   created_at: string;
   updated_at: string;
@@ -59,6 +63,7 @@ export interface PublicArticle {
   author: string;
   status: ArticleStatus;
   pinned: boolean;
+  isTest?: boolean;
   date: string;
   updatedAt: string;
   url: string;
@@ -69,5 +74,6 @@ export interface PublicArticle {
 
 export type QueueJob =
   | { type: 'threads_publish'; articleId: string; socialPostId: string }
-  | { type: 'collect_sources' }
+  | { type: 'collect_sources'; mode?: 'live' | 'test' }
+  | { type: 'run_pipeline'; mode?: 'live' | 'test' }
   | { type: 'retry_social' };

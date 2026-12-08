@@ -50,18 +50,43 @@
   async function renderOverview() {
     const data = await api('/v1/admin/overview');
     const o = data.overview;
+    const ops = data.ops || {};
+    const today = ops.today || {};
+    const quotas = ops.quotas || {};
+    const schedule = ops.schedule || {};
     setStopBadge(o.emergencyStop);
     viewEl.innerHTML = `
       <div class="grid">
-        <div class="card"><h3>已發布</h3><div class="value">${o.publishedCount}</div></div>
-        <div class="card"><h3>草稿</h3><div class="value">${o.draftCount}</div></div>
-        <div class="card"><h3>待審核</h3><div class="value">${o.reviewCount}</div></div>
-        <div class="card"><h3>定時自動發布</h3><div class="value" style="font-size:1.1rem">${o.scheduledPublishEnabled ? '啟用' : '關閉'}</div></div>
+        <div class="card"><h3>今日採集</h3><div class="value">${today.collected || 0}</div></div>
+        <div class="card"><h3>AI 編輯完成</h3><div class="value">${today.aiEdited || 0}</div></div>
+        <div class="card"><h3>正式發布</h3><div class="value">${today.published || 0}</div></div>
+        <div class="card"><h3>Threads 發文</h3><div class="value">${today.threadsPosted || 0}</div></div>
+        <div class="card"><h3>重複攔截</h3><div class="value">${today.deduped || 0}</div></div>
+        <div class="card"><h3>AI 剩餘額度</h3><div class="value">${quotas.aiRemaining ?? '—'}</div></div>
+        <div class="card"><h3>Threads 剩餘額度</h3><div class="value">${quotas.threadsRemaining ?? '—'}</div></div>
+        <div class="card"><h3>下次執行</h3><div class="value" style="font-size:.95rem">${esc(schedule.nextPipelineAt || '未排程')}</div></div>
+      </div>
+      <div class="card">
+        <h3>自動化狀態（真實後端）</h3>
+        <p class="muted">採集 ${schedule.autoCollectEnabled ? 'ON' : 'OFF'} · 測試模式 ${schedule.pipelineTestMode ? 'ON' : 'OFF'} · 總開關 ${schedule.autoPublishMaster ? 'ON' : 'OFF'} · 定時發布 ${schedule.scheduledPublishEnabled ? 'ON' : 'OFF'}</p>
+        <p class="muted">上次執行：${esc(schedule.lastPipelineRunAt || '—')}（${esc(schedule.lastPipelineStatus || '—')}）</p>
       </div>
       <div class="channels">
         <div class="channel live"><strong>Threads</strong><div class="state">${o.threadsTokenConfigured ? '已連線（官方 API）' : '未設定 Token'}</div></div>
+        <div class="channel ${o.workersAiConfigured ? 'live' : ''}"><strong>Workers AI</strong><div class="state">${o.workersAiConfigured ? '已綁定' : '未綁定'}</div></div>
         <div class="channel"><strong>Instagram</strong><div class="state">預留架構 · 未授權，顯示未連線</div></div>
         <div class="channel"><strong>Facebook</strong><div class="state">預留架構 · 未授權，顯示未連線</div></div>
+      </div>
+      <div class="card">
+        <h3>來源健康狀態</h3>
+        <table><thead><tr><th>來源</th><th>啟用</th><th>上次成功</th><th>錯誤</th></tr></thead><tbody>
+          ${(ops.sources || []).map((s) => `<tr>
+            <td>${esc(s.name)}</td>
+            <td>${s.enabled ? '是' : '否'}</td>
+            <td>${esc(s.last_success_at || '—')}</td>
+            <td>${esc(s.last_error || '—')}</td>
+          </tr>`).join('') || '<tr><td colspan="4" class="empty">尚無來源</td></tr>'}
+        </tbody></table>
       </div>
       <div class="card">
         <h3>最近社群任務</h3>
@@ -83,10 +108,11 @@
   }
 
   async function renderArticles() {
-    const data = await api('/v1/admin/articles?status=all');
+    const data = await api('/v1/admin/articles?status=all&includeTest=1');
     viewEl.innerHTML = `
       <div class="card stack">
-        <div class="notice">建立新聞後可發布至官網。發布成功會建立 Threads 任務（真實 API，不模擬成功）。</div>
+        <div class="notice">建立新聞後可發布至官網。測試文章請勾選測試模式；公開驗收後必須清除。發布走真實 API，不模擬成功。</div>
+        <label><input type="checkbox" id="a-test" checked /> 測試文章（is_test，不進正式官網）</label>
         <div class="row">
           <div class="field"><label>標題</label><input id="a-title" /></div>
           <div class="field"><label>分類</label>
@@ -114,13 +140,14 @@
           <thead><tr><th>標題</th><th>分類</th><th>狀態</th><th>置頂</th><th>操作</th></tr></thead>
           <tbody>
             ${(data.articles || []).map((a) => `<tr>
-              <td><strong>${esc(a.title)}</strong><div class="muted">${esc(a.url || '')}</div></td>
+              <td><strong>${esc(a.title)}</strong><div class="muted">${esc(a.url || '')}${a.isTest ? ' · TEST' : ''}</div></td>
               <td>${esc(a.category)}</td>
               <td><span class="pill ${esc(a.status || (a.published ? 'published' : 'draft'))}">${esc(a.status || (a.published ? 'published' : 'draft'))}</span></td>
               <td>${a.pinned ? '是' : '否'}</td>
               <td class="row">
                 <button class="btn btn-secondary" data-publish="${esc(a.id)}">發布</button>
                 <button class="btn btn-secondary" data-pin="${esc(a.id)}" data-pinned="${a.pinned ? '0' : '1'}">${a.pinned ? '解除置頂' : '置頂'}</button>
+                <button class="btn btn-secondary" data-retract="${esc(a.id)}">下架</button>
               </td>
             </tr>`).join('') || '<tr><td colspan="5" class="empty">尚無新聞</td></tr>'}
           </tbody>
@@ -140,6 +167,7 @@
             sourceName: $('a-source').value || null,
             author: $('a-author').value || 'TNC 編輯',
             sensitive: $('a-sensitive').checked,
+            isTest: $('a-test').checked,
             status: $('a-sensitive').checked ? 'review' : 'draft',
           }),
         });
@@ -174,26 +202,67 @@
         }
       };
     });
+
+    viewEl.querySelectorAll('[data-retract]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api(`/v1/admin/articles/${btn.dataset.retract}/retract`, {
+            method: 'PATCH',
+            body: '{}',
+          });
+          await renderArticles();
+        } catch (e) {
+          alert(e.message);
+        }
+      };
+    });
   }
 
   async function renderSources() {
     const data = await api('/v1/admin/sources');
-    viewEl.innerHTML = `<div class="card"><h3>新聞來源</h3>
-      <p class="muted">優先導入具商業利用授權的政府開放資料；未授權來源預設停用。</p>
-      <table><thead><tr><th>名稱</th><th>授權</th><th>啟用</th><th>備註</th></tr></thead><tbody>
+    viewEl.innerHTML = `<div class="card stack">
+      <h3>新聞來源</h3>
+      <p class="muted">優先政府開放資料與具合法利用授權來源；含更新頻率、授權與健康狀態。</p>
+      <div class="row">
+        <button class="btn btn-secondary" id="run-collect">立即採集（測試模式）</button>
+      </div>
+      <table><thead><tr><th>名稱</th><th>類型</th><th>授權</th><th>頻率(分)</th><th>啟用</th><th>健康</th></tr></thead><tbody>
       ${(data.sources || []).map((s) => `<tr>
-        <td>${esc(s.name)}</td><td>${esc(s.license || '')}</td>
-        <td>${s.enabled ? '是' : '否'}</td><td>${esc(s.notes || '')}</td>
+        <td>${esc(s.name)}</td>
+        <td>${esc(s.kind || '')}</td>
+        <td>${esc(s.license || '')}</td>
+        <td>${esc(s.poll_minutes || '')}</td>
+        <td>${s.enabled ? '是' : '否'}</td>
+        <td>${esc(s.last_error ? `錯誤：${s.last_error}` : (s.last_success_at || '尚未採集'))}</td>
       </tr>`).join('')}
       </tbody></table></div>`;
+    $('run-collect').onclick = async () => {
+      try {
+        const result = await api('/v1/admin/collect', { method: 'POST', body: JSON.stringify({ mode: 'test' }) });
+        alert(JSON.stringify(result.result || result, null, 2));
+        await renderSources();
+      } catch (e) { alert(e.message); }
+    };
   }
 
   async function renderAi() {
+    const ops = await api('/v1/admin/ops');
+    const q = (ops.ops && ops.ops.quotas) || {};
     viewEl.innerHTML = `<div class="card stack">
       <h3>AI 編輯中心</h3>
-      <p class="muted">預留多方來源比對、摘要改寫與敏感事件標記。驗收前僅支援人工建立與發布，不會自動生成未驗證新聞。</p>
-      <div class="notice">規則：禁止直接複製其他媒體全文與未授權圖片；無法驗證者不自動發布；重大敏感事件必須人工審核。</div>
+      <p class="muted">Cloudflare Workers AI：分類、標題、摘要、內文與來源標註。正式媒體語氣，禁止捏造與未授權圖片。</p>
+      <div class="notice">今日 AI 用量：${q.aiUsed || 0} / ${q.aiLimit || 0}（剩餘 ${q.aiRemaining || 0}）</div>
+      <div class="row">
+        <button class="btn btn-primary" id="run-pipeline-test">執行測試流水線</button>
+      </div>
+      <p class="muted">測試流水線會採集→去重→AI 編輯；文章標記 is_test，不會進入正式官網／Sitemap。</p>
     </div>`;
+    $('run-pipeline-test').onclick = async () => {
+      try {
+        const result = await api('/v1/admin/pipeline/run', { method: 'POST', body: JSON.stringify({ mode: 'test' }) });
+        alert(JSON.stringify(result.result || result, null, 2));
+      } catch (e) { alert(e.message); }
+    };
   }
 
   async function renderHeadline() {
@@ -236,19 +305,27 @@
     const map = Object.fromEntries((data.settings || []).map((s) => [s.key, s.value]));
     viewEl.innerHTML = `<div class="card stack">
       <h3>自動化排程</h3>
-      <p class="muted">Cron + Queues 已部署。完整自動發布須等人工驗收通過後才可啟用。</p>
+      <p class="muted">Cron 每 5 分鐘。正式自動發布需「採集 + 定時發布 + 總開關」同時啟用；預設測試模式避免進入正式庫。</p>
+      <label><input type="checkbox" id="collect" ${map.auto_collect_enabled === 'true' ? 'checked' : ''}/> 啟用自動採集</label>
+      <label><input type="checkbox" id="testmode" ${map.pipeline_test_mode !== 'false' ? 'checked' : ''}/> 測試模式（is_test，不進正式官網）</label>
+      <label><input type="checkbox" id="master" ${map.auto_publish_master === 'true' ? 'checked' : ''}/> 自動發布總開關</label>
       <label><input type="checkbox" id="sched" ${map.scheduled_publish_enabled === 'true' ? 'checked' : ''}/> 啟用定時自動發布</label>
       <label><input type="checkbox" id="auto-threads" ${map.auto_threads_enabled !== 'false' ? 'checked' : ''}/> 官網發布後自動建立 Threads 任務</label>
       <div class="field"><label>Threads 每日額度</label><input id="quota" type="number" value="${esc(map.threads_daily_limit || '50')}" /></div>
+      <div class="field"><label>AI 每日額度</label><input id="ai-quota" type="number" value="${esc(map.ai_daily_limit || '200')}" /></div>
       <button class="btn btn-primary" id="save-auto">儲存</button>
     </div>`;
     $('save-auto').onclick = async () => {
       await api('/v1/admin/settings', {
         method: 'POST',
         body: JSON.stringify({
+          auto_collect_enabled: $('collect').checked,
+          pipeline_test_mode: $('testmode').checked,
+          auto_publish_master: $('master').checked,
           scheduled_publish_enabled: $('sched').checked,
           auto_threads_enabled: $('auto-threads').checked,
           threads_daily_limit: Number($('quota').value || 50),
+          ai_daily_limit: Number($('ai-quota').value || 200),
         }),
       });
       alert('已儲存');

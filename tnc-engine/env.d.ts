@@ -3,6 +3,7 @@ declare namespace Cloudflare {
     DB: D1Database;
     JOB_QUEUE: Queue;
     ASSETS?: Fetcher;
+    AI?: Ai;
 
     THREADS_ACCESS_TOKEN?: string;
     ENGINE_ADMIN_TOKEN?: string;

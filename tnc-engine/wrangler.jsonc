@@ -9,6 +9,9 @@
   "observability": {
     "enabled": true
   },
+  "ai": {
+    "binding": "AI"
+  },
   "vars": {
     "SITE_PUBLIC_URL": "https://taiwannc.com",
     "BRAND_NAME": "TNC 台灣網路觀察新聞網",
@@ -39,9 +42,9 @@
       }
     ]
   },
-  // Cron registered; auto-publish remains gated by system_settings.scheduled_publish_enabled.
+  // Every 5 minutes; live auto-publish remains gated by auto_publish_master / scheduled_publish_enabled.
   "triggers": {
-    "crons": ["*/15 * * * *"]
+    "crons": ["*/5 * * * *"]
   },
   "assets": {
     "directory": "./public",

@@ -28,12 +28,18 @@ export async function publishArticle(env: Env, id: string): Promise<{
 
   const article = await updateArticle(env, id, { status: 'published' } satisfies Partial<ArticleInput>);
   const pub = toPublicArticle(env, article, true);
-  await writeAudit(env, 'article_published', { id: article.id, slug: article.slug, url: pub.url });
+  await writeAudit(env, 'article_published', {
+    id: article.id,
+    slug: article.slug,
+    url: pub.url,
+    isTest: article.is_test === 1,
+  });
 
   let socialPostId: string | null = null;
   let threadsQueued = false;
 
-  if (await isAutoThreadsEnabled(env)) {
+  // Test-mode articles stay out of public surfaces and must not post to Threads.
+  if (article.is_test !== 1 && (await isAutoThreadsEnabled(env))) {
     const caption = buildThreadsCaption(article, pub.url);
     const social = await ensureThreadsJob(env, article.id, caption);
     socialPostId = social.id;

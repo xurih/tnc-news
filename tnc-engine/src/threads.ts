@@ -135,3 +135,30 @@ export async function publishTextPost(env: Env, text: string): Promise<ThreadsPu
     text: cleaned,
   };
 }
+
+export async function deleteThreadsMedia(
+  env: Env,
+  mediaId: string,
+): Promise<{ deleted: boolean; mediaId: string; raw: unknown }> {
+  const accessToken = requireSecret(env.THREADS_ACCESS_TOKEN, 'THREADS_ACCESS_TOKEN');
+  const id = mediaId.trim();
+  if (!id) {
+    throw new EngineError(400, 'invalid_media_id', 'Threads media id is required.');
+  }
+
+  try {
+    const raw = await threadsRequest<unknown>(`/${encodeURIComponent(id)}`, accessToken, {
+      method: 'DELETE',
+    });
+    return { deleted: true, mediaId: id, raw };
+  } catch (error) {
+    if (error instanceof EngineError) {
+      throw new EngineError(
+        error.status,
+        error.code === 'threads_api_error' ? 'threads_delete_failed' : error.code,
+        error.message,
+      );
+    }
+    throw error;
+  }
+}
