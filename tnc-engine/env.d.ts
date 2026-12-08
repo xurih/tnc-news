@@ -1,10 +1,16 @@
 declare namespace Cloudflare {
   interface Env {
-    /** Threads long-lived user access token (Runtime Secret). */
+    DB: D1Database;
+    JOB_QUEUE: Queue;
+    ASSETS?: Fetcher;
+
     THREADS_ACCESS_TOKEN?: string;
-    /** Bearer token required by /v1/threads/* routes (Runtime Secret). */
     ENGINE_ADMIN_TOKEN?: string;
-    /** Optional Threads user id override; otherwise resolved via /me. */
     THREADS_USER_ID?: string;
+
+    SITE_PUBLIC_URL: string;
+    BRAND_NAME: string;
+    BRAND_HANDLE: string;
+    BRAND_FOUNDED: string;
   }
 }

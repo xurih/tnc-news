@@ -1,12 +1,24 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "tnc-news",
+  "main": "workers/tnc-news-gateway.js",
   "compatibility_date": "2026-07-08",
   "compatibility_flags": ["nodejs_compat"],
   "observability": {
     "enabled": true
   },
+  "vars": {
+    "ENGINE_ORIGIN": "https://tnc-engine.xluc640.workers.dev"
+  },
+  "services": [
+    {
+      "binding": "ENGINE",
+      "service": "tnc-engine"
+    }
+  ],
   "assets": {
-    "directory": "."
+    "directory": ".",
+    "binding": "ASSETS",
+    "run_worker_first": true
   }
 }

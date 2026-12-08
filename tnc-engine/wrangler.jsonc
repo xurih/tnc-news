@@ -8,17 +8,44 @@
   "preview_urls": false,
   "observability": {
     "enabled": true
+  },
+  "vars": {
+    "SITE_PUBLIC_URL": "https://taiwannc.com",
+    "BRAND_NAME": "TNC 台灣網路觀察新聞網",
+    "BRAND_HANDLE": "@twtnc",
+    "BRAND_FOUNDED": "2024"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tnc-news-db",
+      "database_id": "0e927c5d-6875-4c36-9ef3-dc14d160b599",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "JOB_QUEUE",
+        "queue": "tnc-engine-jobs"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "tnc-engine-jobs",
+        "max_batch_size": 5,
+        "max_retries": 5,
+        "dead_letter_queue": "tnc-engine-jobs-dlq"
+      }
+    ]
+  },
+  // Cron registered; auto-publish remains gated by system_settings.scheduled_publish_enabled.
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
   }
-  // Runtime secrets (set via `wrangler secret put`, never commit values):
-  // - THREADS_ACCESS_TOKEN  Threads long-lived user access token
-  // - ENGINE_ADMIN_TOKEN    Bearer token required by /v1/threads/* routes
-  //
-  // Optional secret/var:
-  // - THREADS_USER_ID       Override Threads user id; otherwise resolved via /me
-  //
-  // Cron Triggers are supported by the Worker (`scheduled` export) but intentionally
-  // left disabled for the initial Threads publish test. Enable later, for example:
-  // "triggers": {
-  //   "crons": ["0 * * * *"]
-  // }
 }

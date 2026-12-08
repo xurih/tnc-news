@@ -1,6 +1,6 @@
 /* TNC NEWS - News Loader
- * 優先讀取 js/news-data.json（公開靜態檔，所有訪客可讀）
- * 後台瀏覽器可 fallback 至 JSONBin（需 API Key）
+ * Prefer live feed from tnc-engine (no redeploy required).
+ * Fallback to js/news-data.json, then JSONBin.
  */
 (function () {
   'use strict';
@@ -12,6 +12,10 @@
   var JSONBIN_BIN = keys.jsonbinBinId
     || (window.TNC_CONFIG && window.TNC_CONFIG.jsonbinBinId)
     || '';
+  var ENGINE_URL = (window.TNC_CONFIG && window.TNC_CONFIG.engineUrl)
+    || 'https://tnc-engine.xluc640.workers.dev';
+  var SITE_URL = (window.TNC_CONFIG && window.TNC_CONFIG.siteUrl)
+    || 'https://taiwannc.com';
 
   var CAT_PAGES = {
     society: '\u793E\u6703',
@@ -31,6 +35,8 @@
   }
 
   function articleUrl(article) {
+    if (article.url) return article.url;
+    if (article.slug) return SITE_URL.replace(/\/$/, '') + '/news/' + encodeURIComponent(article.slug);
     var prefix = isInPagesDir() ? 'news/' : 'pages/news/';
     return prefix + encodeURIComponent(article.id) + '.html';
   }
@@ -56,21 +62,46 @@
   }
 
   function publishedNews(news) {
-    return news.filter(function(n) { return n.published !== false; });
+    return news.filter(function(n) { return n.published !== false && n.status !== 'draft' && n.status !== 'retracted' && n.status !== 'review'; });
   }
 
-  /* ===== INDEX PAGE ===== */
+  function sortNews(news) {
+    return news.slice().sort(function(a, b) {
+      var ap = a.pinned || a.featured ? 1 : 0;
+      var bp = b.pinned || b.featured ? 1 : 0;
+      if (ap !== bp) return bp - ap;
+      return new Date(b.date).getTime() - new Date(a.date).getTime();
+    });
+  }
+
+  function emptyStateHtml(title, subtitle) {
+    return '<div class="tnc-empty-state" style="padding:48px 20px;text-align:center;color:#777">'
+      + '<div style="font-size:2rem;margin-bottom:12px;opacity:.45"><i class="fa-regular fa-newspaper"></i></div>'
+      + '<h3 style="margin:0 0 8px;color:#bbb;font-size:1.05rem">' + esc(title) + '</h3>'
+      + '<p style="margin:0;color:#666;font-size:.9rem;line-height:1.6">' + esc(subtitle) + '</p>'
+      + '</div>';
+  }
+
   function renderHero(news) {
     var hero = document.querySelector('.section-hero');
     if (!hero) return;
-    var featured = news.filter(function(n) { return n.featured === true; });
-    var top = featured.length ? featured[0] : news[0];
-    var rest = news.filter(function(n) { return n !== top; });
-    var sides = rest.slice(0, 3);
-
     var primaryEl = hero.querySelector('.hero-primary');
     var sideEl = hero.querySelector('.hero-side');
     if (!primaryEl || !sideEl) return;
+
+    if (!news.length) {
+      primaryEl.innerHTML = emptyStateHtml(
+        '目前尚無新聞',
+        'TNC NEWS 編採系統運作中，最新核實報導將顯示於此。'
+      );
+      sideEl.innerHTML = '';
+      return;
+    }
+
+    var featured = news.filter(function(n) { return n.pinned === true || n.featured === true; });
+    var top = featured.length ? featured[0] : news[0];
+    var rest = news.filter(function(n) { return n !== top; });
+    var sides = rest.slice(0, 3);
 
     var imgHtml = top.image
       ? '<img src="' + esc(top.image) + '" alt="' + esc(top.title) + '" style="width:100%;height:100%;object-fit:cover;display:block" />'
@@ -103,9 +134,12 @@
   function renderBreakingTicker(news) {
     var track = document.querySelector('.ticker-track');
     if (!track) return;
+    if (!news.length) {
+      track.innerHTML = '<span>TNC NEWS \u7DE8\u63A1\u4E2D\uFF0C\u6682\u7121\u5373\u6642\u65B0\u805E</span>';
+      return;
+    }
     var breaking = news.filter(function(n) { return n.category === '\u5373\u6642'; }).slice(0, 8);
     var items = breaking.length ? breaking : news.slice(0, 5);
-    if (!items.length) return;
     var txt = items.map(function(n) { return esc(n.title); }).join(' &nbsp;&bull;&nbsp; ');
     track.innerHTML = '<span>' + txt + ' &nbsp;&bull;&nbsp; ' + txt + '</span>';
   }
@@ -116,7 +150,10 @@
     var grid = sec.querySelector('.cat-grid');
     if (!grid) return;
     var items = news.filter(function(n) { return n.category === cat; }).slice(0, 2);
-    if (!items.length) return;
+    if (!items.length) {
+      grid.innerHTML = emptyStateHtml(cat + '分類暫無新聞', '核實報導發布後將自動更新此區。');
+      return;
+    }
     grid.innerHTML = items.map(function(n) {
       var imgHtml = n.image
         ? '<img src="' + esc(n.image) + '" alt="" style="width:100%;height:100%;object-fit:cover;display:block" />'
@@ -135,7 +172,10 @@
     var list = document.querySelector('.hot-list');
     if (!list) return;
     var items = news.slice(0, 5);
-    if (!items.length) return;
+    if (!items.length) {
+      list.innerHTML = '<li class="hot-item" style="color:#666">目前尚無熱門新聞</li>';
+      return;
+    }
     list.innerHTML = items.map(function(n, i) {
       return '<li class="hot-item">'
         + '<span class="hot-rank">' + String(i + 1).padStart(2, '0') + '</span>'
@@ -164,7 +204,10 @@
     var wlist = target.querySelector('.widget-news-list');
     if (!wlist) return;
     var items = news.filter(function(n) { return n.category === cat; }).slice(0, 3);
-    if (!items.length) return;
+    if (!items.length) {
+      wlist.innerHTML = '<div class="wn-item" style="color:#666;font-size:.85rem">暫無' + esc(cat) + '新聞</div>';
+      return;
+    }
     wlist.innerHTML = items.map(function(n) {
       return '<div class="wn-item">'
         + '<a href="' + articleUrl(n) + '" class="wn-img" style="overflow:hidden;display:flex;align-items:center;justify-content:center">'
@@ -178,7 +221,6 @@
   }
 
   function renderIndex(news) {
-    if (!news.length) return;
     renderHero(news);
     renderBreakingTicker(news);
     renderCatSection('\u793E\u6703', news);
@@ -193,31 +235,32 @@
     renderSidebarWidget('\u9AD4\u80B2', news);
   }
 
-  /* ===== CATEGORY PAGE ===== */
   function renderCategoryPage(cat, news) {
     var catNews = news.filter(function(n) { return n.category === cat; });
-    if (!catNews.length) return;
-
     renderBreakingTicker(news);
 
     var stats = document.querySelectorAll('.cat-banner-stat');
     if (stats[0]) stats[0].innerHTML = '<i class="fa-regular fa-newspaper"></i> \u5171 ' + catNews.length + ' \u7BC7\u6587\u7AE0';
-    if (stats[1]) stats[1].innerHTML = '<i class="fa-regular fa-clock"></i> \u6700\u5F8C\u66F4\u65B0\uFF1A' + fmtDate(catNews[0].date);
+    if (stats[1]) stats[1].innerHTML = '<i class="fa-regular fa-clock"></i> \u6700\u5F8C\u66F4\u65B0\uFF1A' + (catNews[0] ? fmtDate(catNews[0].date) : '\u2014');
 
     var featuredWrap = document.querySelector('.cat-featured .news-card--hero');
     if (featuredWrap) {
-      var top = catNews[0];
-      var imgHtml = top.image
-        ? '<img src="' + esc(top.image) + '" alt="' + esc(top.title) + '" style="width:100%;height:100%;object-fit:cover;display:block" />'
-        : '<div class="placeholder-icon"><i class="fa-regular fa-newspaper"></i></div>';
-      featuredWrap.innerHTML = '<a href="' + articleUrl(top) + '" class="card-img card-img--placeholder">' + imgHtml + '</a>'
-        + '<div class="card-body">'
-        + '<span class="card-tag">' + esc(top.category) + '</span>'
-        + '<h2 class="card-title"><a href="' + articleUrl(top) + '">' + esc(top.title) + '</a></h2>'
-        + (top.excerpt ? '<p class="card-excerpt">' + esc(top.excerpt) + '</p>' : '')
-        + '<div class="card-meta"><span><i class="fa-regular fa-clock"></i> ' + fmtDate(top.date) + '</span>'
-        + '<span><i class="fa-regular fa-user"></i> ' + esc(top.author || 'TNC \u7DE8\u8F2F') + '</span></div>'
-        + '</div>';
+      if (!catNews.length) {
+        featuredWrap.innerHTML = emptyStateHtml(cat + '尚無新聞', '此分類目前沒有已發布報導。');
+      } else {
+        var top = catNews[0];
+        var imgHtml = top.image
+          ? '<img src="' + esc(top.image) + '" alt="' + esc(top.title) + '" style="width:100%;height:100%;object-fit:cover;display:block" />'
+          : '<div class="placeholder-icon"><i class="fa-regular fa-newspaper"></i></div>';
+        featuredWrap.innerHTML = '<a href="' + articleUrl(top) + '" class="card-img card-img--placeholder">' + imgHtml + '</a>'
+          + '<div class="card-body">'
+          + '<span class="card-tag">' + esc(top.category) + '</span>'
+          + '<h2 class="card-title"><a href="' + articleUrl(top) + '">' + esc(top.title) + '</a></h2>'
+          + (top.excerpt ? '<p class="card-excerpt">' + esc(top.excerpt) + '</p>' : '')
+          + '<div class="card-meta"><span><i class="fa-regular fa-clock"></i> ' + fmtDate(top.date) + '</span>'
+          + '<span><i class="fa-regular fa-user"></i> ' + esc(top.author || 'TNC \u7DE8\u8F2F') + '</span></div>'
+          + '</div>';
+      }
     }
 
     var countEl = document.querySelector('.articles-count');
@@ -225,34 +268,88 @@
 
     var grid = document.querySelector('.articles-grid');
     if (grid) {
-      grid.innerHTML = catNews.slice(0, 12).map(function(n) {
-        var imgHtml = n.image
-          ? '<img src="' + esc(n.image) + '" alt="" style="width:100%;height:100%;object-fit:cover;display:block" />'
-          : '<i class="fa-solid fa-newspaper"></i>';
-        return '<div class="article-card">'
-          + '<a href="' + articleUrl(n) + '" class="article-card-img">' + imgHtml + '</a>'
-          + '<div class="article-card-body">'
-          + '<span class="article-card-tag">' + esc(n.category) + '</span>'
-          + '<p class="article-card-title"><a href="' + articleUrl(n) + '">' + esc(n.title) + '</a></p>'
-          + '<div class="article-card-meta"><span><i class="fa-regular fa-clock"></i> ' + fmtDate(n.date) + '</span></div>'
-          + '</div></div>';
-      }).join('');
+      if (!catNews.length) {
+        grid.innerHTML = emptyStateHtml('此分類暫無內容', '請稍後再查看最新核實新聞。');
+      } else {
+        grid.innerHTML = catNews.slice(0, 12).map(function(n) {
+          var img = n.image
+            ? '<img src="' + esc(n.image) + '" alt="" style="width:100%;height:100%;object-fit:cover;display:block" />'
+            : '<i class="fa-solid fa-newspaper"></i>';
+          return '<div class="article-card">'
+            + '<a href="' + articleUrl(n) + '" class="article-card-img">' + img + '</a>'
+            + '<div class="article-card-body">'
+            + '<span class="article-card-tag">' + esc(n.category) + '</span>'
+            + '<p class="article-card-title"><a href="' + articleUrl(n) + '">' + esc(n.title) + '</a></p>'
+            + '<div class="article-card-meta"><span><i class="fa-regular fa-clock"></i> ' + fmtDate(n.date) + '</span></div>'
+            + '</div></div>';
+        }).join('');
+      }
     }
 
     renderHotList(news);
   }
 
+  function wireSearch(news) {
+    var input = document.getElementById('search-input') || document.querySelector('#search-bar input');
+    var toggle = document.getElementById('search-toggle');
+    if (!input) return;
+
+    function runSearch() {
+      var q = (input.value || '').trim().toLowerCase();
+      if (!q) {
+        renderAll(news);
+        return;
+      }
+      var hits = news.filter(function(n) {
+        return [n.title, n.excerpt, n.category, (n.tags || []).join(' ')].join(' ').toLowerCase().indexOf(q) !== -1;
+      });
+      if (document.querySelector('.section-hero')) {
+        renderHero(hits);
+        renderHotList(hits);
+        var hero = document.querySelector('.section-hero');
+        if (hero && !hits.length) {
+          var primaryEl = hero.querySelector('.hero-primary');
+          if (primaryEl) primaryEl.innerHTML = emptyStateHtml('找不到相關新聞', '請嘗試其他關鍵字。');
+        }
+      } else {
+        var pageCat = getPageCategory();
+        if (pageCat) renderCategoryPage(pageCat, hits);
+      }
+    }
+
+    input.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runSearch();
+      }
+    });
+    if (toggle) toggle.addEventListener('click', function() { setTimeout(function(){ input.focus(); }, 0); });
+  }
+
   function renderAll(news) {
-    var published = publishedNews(news);
-    if (!published.length) return;
+    var published = sortNews(publishedNews(news));
+    window.__TNC_NEWS__ = published;
 
     if (document.querySelector('.section-hero')) {
       renderIndex(published);
+      wireSearch(published);
       return;
     }
 
     var pageCat = getPageCategory();
-    if (pageCat) renderCategoryPage(pageCat, published);
+    if (pageCat) {
+      renderCategoryPage(pageCat, published);
+      wireSearch(published);
+    }
+  }
+
+  function fetchFromEngine() {
+    return fetch(ENGINE_URL.replace(/\/$/, '') + '/v1/public/feed?_=' + Date.now(), { cache: 'no-store' })
+      .then(function(r) {
+        if (!r.ok) throw new Error('engine HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function(data) { return data.news || []; });
   }
 
   function fetchFromJsonbin() {
@@ -275,13 +372,13 @@
       .then(function(data) { return data.news || []; });
   }
 
-  fetchFromStaticFile()
+  fetchFromEngine()
+    .catch(function() { return fetchFromStaticFile(); })
+    .catch(function() { return fetchFromJsonbin(); })
     .then(renderAll)
-    .catch(function() {
-      return fetchFromJsonbin().then(renderAll);
-    })
     .catch(function(err) {
       console.warn('[TNC news-loader] ' + err.message);
+      renderAll([]);
     });
 
 })();

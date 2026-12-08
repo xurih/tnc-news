@@ -19,3 +19,55 @@ export class EngineError extends Error {
     this.code = code;
   }
 }
+
+export type ArticleStatus = 'draft' | 'review' | 'published' | 'retracted';
+
+export interface ArticleRecord {
+  id: string;
+  slug: string;
+  title: string;
+  excerpt: string;
+  content: string;
+  cover_url: string | null;
+  category: string;
+  tags_json: string;
+  source_name: string | null;
+  source_url: string | null;
+  author: string;
+  status: ArticleStatus;
+  pinned: number;
+  sensitive: number;
+  published_at: string | null;
+  created_at: string;
+  updated_at: string;
+  seo_title: string | null;
+  seo_description: string | null;
+  og_image: string | null;
+}
+
+export interface PublicArticle {
+  id: string;
+  slug: string;
+  title: string;
+  excerpt: string;
+  content?: string;
+  image: string | null;
+  category: string;
+  tags: string[];
+  sourceName: string | null;
+  sourceUrl: string | null;
+  author: string;
+  status: ArticleStatus;
+  pinned: boolean;
+  date: string;
+  updatedAt: string;
+  url: string;
+  seoTitle: string;
+  seoDescription: string;
+  ogImage: string | null;
+}
+
+export type QueueJob =
+  | { type: 'threads_publish'; articleId: string; socialPostId: string }
+  | { type: 'collect_sources' }
+  | { type: 'retry_social' };

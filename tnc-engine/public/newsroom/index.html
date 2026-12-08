@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TNC Newsroom</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./newsroom.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">TNC</div>
+        <div>
+          <strong>Newsroom</strong>
+          <span>台灣網路觀察新聞網</span>
+        </div>
+      </div>
+      <nav id="nav">
+        <button data-view="overview" class="active">營運總覽</button>
+        <button data-view="articles">新聞管理</button>
+        <button data-view="sources">新聞來源</button>
+        <button data-view="ai">AI 編輯中心</button>
+        <button data-view="headline">頭條管理</button>
+        <button data-view="social">社群發布</button>
+        <button data-view="automation">自動化排程</button>
+        <button data-view="logs">系統執行紀錄</button>
+        <button data-view="emergency" class="danger">緊急停止開關</button>
+      </nav>
+      <div class="sidebar-foot">
+        <label>Admin Token</label>
+        <input id="admin-token" type="password" placeholder="ENGINE_ADMIN_TOKEN" autocomplete="off" />
+        <button id="save-token" class="btn btn-secondary">儲存 Token</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="top">
+        <div>
+          <h1 id="view-title">營運總覽</h1>
+          <p class="muted">正式新聞引擎 · 非模擬發布</p>
+        </div>
+        <div class="top-actions">
+          <span id="stop-badge" class="badge">STOP OFF</span>
+          <button id="refresh-btn" class="btn btn-secondary">重新整理</button>
+        </div>
+      </header>
+
+      <section id="view" class="view"></section>
+    </main>
+  </div>
+  <script src="./newsroom.js"></script>
+</body>
+</html>

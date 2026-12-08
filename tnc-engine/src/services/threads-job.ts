@@ -1,0 +1,61 @@
+import { writeJobRun } from '../db/audit';
+import { getArticleById, toPublicArticle } from '../db/articles';
+import { getSocialPost, markSocialFailed, markSocialPosted } from '../db/social';
+import { isEmergencyStopped } from '../db/settings';
+import { EngineError, type Env } from '../env';
+import { publishTextPost } from '../threads';
+import { buildThreadsCaption } from './summary';
+import { assertThreadsQuota, bumpThreadsQuota } from './threads-quota';
+
+export async function runThreadsPublishJob(
+  env: Env,
+  articleId: string,
+  socialPostId: string,
+): Promise<void> {
+  if (await isEmergencyStopped(env)) {
+    await markSocialFailed(env, socialPostId, 'Emergency stop enabled');
+    await writeJobRun(env, 'threads_publish', 'skipped', { articleId, reason: 'emergency_stop' });
+    return;
+  }
+
+  const social = await getSocialPost(env, articleId, 'threads');
+  if (!social || social.id !== socialPostId) {
+    throw new EngineError(404, 'social_not_found', 'Threads social job not found.');
+  }
+  if (social.status === 'posted' && social.external_id) {
+    await writeJobRun(env, 'threads_publish', 'deduped', {
+      articleId,
+      externalId: social.external_id,
+    });
+    return;
+  }
+
+  const article = await getArticleById(env, articleId);
+  if (!article || article.status !== 'published') {
+    await markSocialFailed(env, socialPostId, 'Article is not published');
+    return;
+  }
+
+  await assertThreadsQuota(env);
+
+  const pub = toPublicArticle(env, article);
+  const text = social.payload_text || buildThreadsCaption(article, pub.url);
+
+  try {
+    const result = await publishTextPost(env, text);
+    const externalUrl = `https://www.threads.net/@twtnc/post/${result.mediaId}`;
+    await markSocialPosted(env, socialPostId, result.mediaId, externalUrl, text);
+    await bumpThreadsQuota(env);
+    await writeJobRun(env, 'threads_publish', 'posted', {
+      articleId,
+      mediaId: result.mediaId,
+      externalUrl,
+      mocked: false,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Threads publish failed';
+    await markSocialFailed(env, socialPostId, message);
+    await writeJobRun(env, 'threads_publish', 'failed', { articleId, message });
+    throw error;
+  }
+}
