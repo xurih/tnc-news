@@ -7,6 +7,7 @@ export interface ThreadsPublishResult {
   mediaId: string;
   userId: string;
   text: string;
+  permalink: string | null;
 }
 
 interface ThreadsApiErrorBody {
@@ -128,12 +129,33 @@ export async function publishTextPost(env: Env, text: string): Promise<ThreadsPu
     throw new EngineError(502, 'threads_publish_missing', 'Threads did not return a published media id.');
   }
 
+  const permalink = await resolveThreadsPermalink(accessToken, published.id);
+
   return {
     containerId: container.id,
     mediaId: published.id,
     userId,
     text: cleaned,
+    permalink,
   };
+}
+
+/** Official permalink via Graph API — never invent URLs from mediaId alone. */
+export async function resolveThreadsPermalink(
+  accessToken: string,
+  mediaId: string,
+): Promise<string | null> {
+  try {
+    const media = await threadsRequest<{ permalink?: string; shortcode?: string }>(
+      `/${encodeURIComponent(mediaId)}?fields=permalink,shortcode`,
+      accessToken,
+    );
+    if (media.permalink) return media.permalink;
+    if (media.shortcode) return `https://www.threads.net/@twtnc/post/${media.shortcode}`;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export async function deleteThreadsMedia(

@@ -5,6 +5,7 @@ interface __BaseEnv_Env {
 	JOB_QUEUE: Queue;
 	AI: Ai;
 	ASSETS: Fetcher;
+	MEDIA: R2Bucket;
 	SITE_PUBLIC_URL: "https://taiwannc.com";
 	BRAND_NAME: "TNC 台灣網路觀察新聞網";
 	BRAND_HANDLE: "@twtnc";

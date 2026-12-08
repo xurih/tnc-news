@@ -17,7 +17,13 @@ export default {
       });
     }
 
-    if (path === '/sitemap-news.xml' || path.startsWith('/news/')) {
+    if (
+      path === '/sitemap-news.xml' ||
+      path.startsWith('/news/') ||
+      path === '/v1/public/feed' ||
+      path.startsWith('/v1/public/articles/') ||
+      path.startsWith('/v1/public/media/')
+    ) {
       const headers = new Headers(request.headers);
       headers.delete('host');
       headers.set('accept-encoding', 'identity');

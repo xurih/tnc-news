@@ -42,6 +42,10 @@ export interface ArticleRecord {
   pipeline_run_id?: string | null;
   fingerprint?: string | null;
   published_at: string | null;
+  source_published_at?: string | null;
+  event_id?: string | null;
+  verification_status?: string | null;
+  cover_license?: string | null;
   created_at: string;
   updated_at: string;
   seo_title: string | null;
@@ -65,6 +69,8 @@ export interface PublicArticle {
   pinned: boolean;
   isTest?: boolean;
   date: string;
+  sourcePublishedAt?: string | null;
+  verificationStatus?: string | null;
   updatedAt: string;
   url: string;
   seoTitle: string;

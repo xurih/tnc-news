@@ -44,7 +44,20 @@ export async function runThreadsPublishJob(
 
   try {
     const result = await publishTextPost(env, text);
-    const externalUrl = `https://www.threads.net/@twtnc/post/${result.mediaId}`;
+    // Permanent URL must come from official API permalink field — never fabricate from mediaId.
+    const externalUrl = result.permalink;
+    if (!externalUrl) {
+      await markSocialPosted(env, socialPostId, result.mediaId, null, text);
+      await bumpThreadsQuota(env);
+      await bumpMetric(env, 'threads_posted', 1);
+      await writeJobRun(env, 'threads_publish', 'posted_no_permalink', {
+        articleId,
+        mediaId: result.mediaId,
+        note: 'Published but permalink field unavailable from API',
+        mocked: false,
+      });
+      return;
+    }
     await markSocialPosted(env, socialPostId, result.mediaId, externalUrl, text);
     await bumpThreadsQuota(env);
     await bumpMetric(env, 'threads_posted', 1);

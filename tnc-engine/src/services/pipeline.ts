@@ -1,12 +1,15 @@
 import { writeAudit, writeJobRun } from '../db/audit';
-import { createArticle, findByFingerprint } from '../db/articles';
+import { createArticle, findByFingerprint, updateArticle } from '../db/articles';
 import { bumpMetric } from '../db/metrics';
 import { getSetting, isEmergencyStopped, setSetting } from '../db/settings';
 import type { Env } from '../env';
 import { newId, nowIso } from '../http';
 import { editStoryWithAi } from './ai-edit';
 import { runCollection } from './collect';
+import { resolveCoverImage } from './media';
 import { publishArticle } from './publish';
+import { attachToEvent } from './verify';
+import { isStale } from '../util/time';
 
 interface SourceItemRow {
   id: string;
@@ -17,16 +20,30 @@ interface SourceItemRow {
   fingerprint: string;
   raw_json: string | null;
   is_test: number;
+  published_at: string | null;
+  event_key: string | null;
+  image_url: string | null;
+  image_license: string | null;
 }
 
 async function loadSourceMeta(env: Env, sourceId: string) {
   return (
-    (await env.DB.prepare('SELECT name, license, category_hint FROM sources WHERE id = ?')
+    (await env.DB.prepare(
+      `SELECT name, license, category_hint, reuse_policy, sector FROM sources WHERE id = ?`,
+    )
       .bind(sourceId)
-      .first<{ name: string; license: string | null; category_hint: string | null }>()) || {
+      .first<{
+        name: string;
+        license: string | null;
+        category_hint: string | null;
+        reuse_policy: string | null;
+        sector: string | null;
+      }>()) || {
       name: sourceId,
       license: null,
       category_hint: null,
+      reuse_policy: 'headline_only',
+      sector: null,
     }
   );
 }
@@ -47,31 +64,59 @@ export async function runPipeline(
     .bind(runId, mode, startedAt)
     .run();
 
+  const metricPrefix = mode === 'test' ? 'test_' : '';
   const stats = {
     collected: 0,
     deduped: 0,
+    merged: 0,
     edited: 0,
+    aiEdited: 0,
+    templateEdited: 0,
     published: 0,
     threadsPosted: 0,
     failed: 0,
     reviewHeld: 0,
+    staleSkipped: 0,
+    unverifiedHeld: 0,
   };
 
   try {
-    const collect = await runCollection(env, mode);
+    const collect = await runCollection(env, mode, { allDue: true, sourceLimit: mode === 'test' ? 40 : 12 });
     stats.collected = collect.inserted;
     stats.deduped = collect.deduped;
+    stats.merged = collect.merged;
 
+    const maxAgeHours = Number(await getSetting(env, 'max_article_age_hours', '36')) || 36;
+    const minSources = Number(await getSetting(env, 'min_sources_for_verify', '2')) || 2;
+
+    // Only process items in the same isolation lane.
     const pending = await env.DB.prepare(
-      `SELECT * FROM source_items WHERE status = 'new' ORDER BY fetched_at ASC LIMIT 8`,
-    ).all<SourceItemRow>();
+      `SELECT * FROM source_items
+       WHERE status = 'new' AND is_test = ?
+       ORDER BY COALESCE(published_at, fetched_at) DESC
+       LIMIT 24`,
+    )
+      .bind(mode === 'test' ? 1 : 0)
+      .all<SourceItemRow>();
 
     for (const item of pending.results ?? []) {
       try {
-        const existing = await findByFingerprint(env, item.fingerprint);
+        // Never treat stale source timestamps as breaking news.
+        if (item.published_at && isStale(item.published_at, maxAgeHours)) {
+          stats.staleSkipped += 1;
+          await bumpMetric(env, `${metricPrefix}stale_skipped`, 1);
+          await env.DB.prepare(
+            `UPDATE source_items SET status = 'stale', updated_at = ? WHERE id = ?`,
+          )
+            .bind(nowIso(), item.id)
+            .run();
+          continue;
+        }
+
+        const existing = await findByFingerprint(env, item.fingerprint, mode === 'test');
         if (existing) {
           stats.deduped += 1;
-          await bumpMetric(env, 'deduped', 1);
+          await bumpMetric(env, `${metricPrefix}deduped`, 1);
           await env.DB.prepare(
             `UPDATE source_items SET status = 'deduped', article_id = ?, updated_at = ? WHERE id = ?`,
           )
@@ -81,6 +126,40 @@ export async function runPipeline(
         }
 
         const meta = await loadSourceMeta(env, item.source_id);
+
+        // headline_only sources corroborate events but do not create primary articles.
+        if (meta.reuse_policy === 'headline_only') {
+          const verifyOnly = await attachToEvent(
+            env,
+            {
+              id: item.id,
+              source_id: item.source_id,
+              title: item.title,
+              published_at: item.published_at,
+              is_test: item.is_test,
+            },
+            { minSources },
+          );
+          await env.DB.prepare(
+            `UPDATE source_items SET status = 'reference', event_key = ?, updated_at = ? WHERE id = ?`,
+          )
+            .bind(verifyOnly.eventKey, nowIso(), item.id)
+            .run();
+          continue;
+        }
+
+        const verification = await attachToEvent(
+          env,
+          {
+            id: item.id,
+            source_id: item.source_id,
+            title: item.title,
+            published_at: item.published_at,
+            is_test: item.is_test,
+          },
+          { minSources },
+        );
+
         const edited = await editStoryWithAi(env, {
           title: item.title,
           summary: item.summary || '',
@@ -90,13 +169,18 @@ export async function runPipeline(
           categoryHint: meta.category_hint,
         });
         stats.edited += 1;
+        if (edited.editorMode === 'ai') stats.aiEdited += 1;
+        else stats.templateEdited += 1;
 
         const isTest = mode === 'test' || item.is_test === 1;
-        const status = edited.needsReview || edited.riskLevel === 'high' ? 'review' : 'draft';
+        const needsVerifyHold = !verification.canPublish && mode === 'live';
+        const status =
+          edited.needsReview || edited.riskLevel === 'high' || needsVerifyHold ? 'review' : 'draft';
+
         const article = await createArticle(env, {
           title: edited.title,
           excerpt: edited.excerpt,
-          content: `${edited.content}\n\n【來源】${edited.sourceAttribution}${item.url ? `\n${item.url}` : ''}`,
+          content: `${edited.content}\n\n【來源】${edited.sourceAttribution}${item.url ? `\n${item.url}` : ''}\n【查證】${verification.reason}（${verification.sourceCount} 來源）`,
           category: edited.category,
           tags: edited.tags,
           sourceName: meta.name,
@@ -108,6 +192,23 @@ export async function runPipeline(
           riskLevel: edited.riskLevel,
           fingerprint: item.fingerprint,
           pipelineRunId: runId,
+          sourcePublishedAt: item.published_at,
+          eventId: verification.eventId,
+          verificationStatus: verification.status,
+        });
+
+        const cover = await resolveCoverImage(env, {
+          title: article.title,
+          category: article.category,
+          sourceImageUrl: item.image_url,
+          sourceImageLicense: item.image_license,
+          reusePolicy: meta.reuse_policy,
+          articleId: article.id,
+        });
+        await updateArticle(env, article.id, {
+          coverUrl: cover.coverUrl,
+          ogImage: cover.coverUrl,
+          coverLicense: cover.coverLicense,
         });
 
         await env.DB.prepare(
@@ -116,10 +217,19 @@ export async function runPipeline(
           .bind(article.id, nowIso(), item.id)
           .run();
 
+        await env.DB.prepare(`UPDATE events SET article_id = ?, updated_at = ? WHERE id = ?`)
+          .bind(article.id, nowIso(), verification.eventId)
+          .run();
+
         const masterOn = (await getSetting(env, 'auto_publish_master', 'false')) === 'true';
-        const allowPublish = mode === 'test' || masterOn;
+        // Test mode may publish as is_test (isolated from public feed). Live needs master + verification.
+        const allowPublish = mode === 'test' || (masterOn && verification.canPublish);
 
         if (!allowPublish) {
+          if (!verification.canPublish) {
+            stats.unverifiedHeld += 1;
+            await bumpMetric(env, `${metricPrefix}unverified_held`, 1);
+          }
           continue;
         }
 
@@ -128,18 +238,17 @@ export async function runPipeline(
           continue;
         }
 
-        // Quality gate: require content + source attribution.
         if (!article.content.includes('【來源】') || article.content.length < 80) {
           stats.failed += 1;
-          await bumpMetric(env, 'failed', 1);
+          await bumpMetric(env, `${metricPrefix}failed`, 1);
           continue;
         }
 
         const published = await publishArticle(env, article.id);
         stats.published += 1;
-        await bumpMetric(env, 'published', 1);
+        await bumpMetric(env, `${metricPrefix}published`, 1);
         if (published.threadsQueued || published.socialPostId) {
-          // actual threads_posted metric increments when job succeeds
+          // threads_posted increments when job succeeds
         }
 
         await env.DB.prepare(
@@ -149,7 +258,7 @@ export async function runPipeline(
           .run();
       } catch (error) {
         stats.failed += 1;
-        await bumpMetric(env, 'failed', 1);
+        await bumpMetric(env, `${metricPrefix}failed`, 1);
         await env.DB.prepare(
           `UPDATE source_items SET status = 'failed', updated_at = ? WHERE id = ?`,
         )
@@ -169,12 +278,21 @@ export async function runPipeline(
       .bind(
         'ok',
         stats.collected,
-        stats.deduped,
+        stats.deduped + stats.merged,
         stats.edited,
         stats.published,
         stats.threadsPosted,
         stats.failed,
-        JSON.stringify({ mode, reviewHeld: stats.reviewHeld }),
+        JSON.stringify({
+          mode,
+          reviewHeld: stats.reviewHeld,
+          staleSkipped: stats.staleSkipped,
+          unverifiedHeld: stats.unverifiedHeld,
+          aiEdited: stats.aiEdited,
+          templateEdited: stats.templateEdited,
+          merged: stats.merged,
+          collectErrors: collect.errors,
+        }),
         nowIso(),
         runId,
       )
@@ -190,7 +308,7 @@ export async function runPipeline(
     );
     await writeAudit(env, 'pipeline_run', { runId, mode, stats });
     await writeJobRun(env, 'run_pipeline', 'ok', { runId, mode, stats });
-    return { ok: true, runId, mode, stats };
+    return { ok: true, runId, mode, stats, collectErrors: collect.errors };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await env.DB.prepare(

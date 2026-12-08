@@ -58,12 +58,13 @@
     viewEl.innerHTML = `
       <div class="grid">
         <div class="card"><h3>今日採集</h3><div class="value">${today.collected || 0}</div></div>
-        <div class="card"><h3>AI 編輯完成</h3><div class="value">${today.aiEdited || 0}</div></div>
+        <div class="card"><h3>AI 成功編輯</h3><div class="value">${today.aiEdited || 0}</div></div>
+        <div class="card"><h3>模板編輯</h3><div class="value">${today.templateEdited || 0}</div></div>
         <div class="card"><h3>正式發布</h3><div class="value">${today.published || 0}</div></div>
         <div class="card"><h3>Threads 發文</h3><div class="value">${today.threadsPosted || 0}</div></div>
         <div class="card"><h3>重複攔截</h3><div class="value">${today.deduped || 0}</div></div>
-        <div class="card"><h3>AI 剩餘額度</h3><div class="value">${quotas.aiRemaining ?? '—'}</div></div>
-        <div class="card"><h3>Threads 剩餘額度</h3><div class="value">${quotas.threadsRemaining ?? '—'}</div></div>
+        <div class="card"><h3>AI 剩餘／成本</h3><div class="value" style="font-size:.95rem">${quotas.aiRemaining ?? '—'} · $${quotas.aiCostUsdToday ?? 0}/${quotas.aiCostLimitUsd ?? 5}</div></div>
+        <div class="card"><h3>Threads 剩餘</h3><div class="value">${quotas.threadsRemaining ?? '—'}</div></div>
         <div class="card"><h3>下次執行</h3><div class="value" style="font-size:.95rem">${esc(schedule.nextPipelineAt || '未排程')}</div></div>
       </div>
       <div class="card">

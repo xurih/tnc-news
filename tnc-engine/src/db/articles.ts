@@ -7,6 +7,7 @@ export interface ArticleInput {
   excerpt?: string;
   content?: string;
   coverUrl?: string | null;
+  coverLicense?: string | null;
   category: string;
   tags?: string[];
   sourceName?: string | null;
@@ -19,6 +20,9 @@ export interface ArticleInput {
   riskLevel?: string;
   fingerprint?: string | null;
   pipelineRunId?: string | null;
+  sourcePublishedAt?: string | null;
+  eventId?: string | null;
+  verificationStatus?: string | null;
   slug?: string;
   seoTitle?: string | null;
   seoDescription?: string | null;
@@ -51,7 +55,10 @@ export function toPublicArticle(env: Env, row: ArticleRecord, includeContent = f
     status: row.status,
     pinned: row.pinned === 1,
     isTest: row.is_test === 1,
-    date: row.published_at || row.created_at,
+    // Prefer original source publish time so stale stories never sort as fresh headlines.
+    date: row.source_published_at || row.published_at || row.created_at,
+    sourcePublishedAt: row.source_published_at || null,
+    verificationStatus: row.verification_status || null,
     updatedAt: row.updated_at,
     url,
     seoTitle: row.seo_title || row.title,
@@ -90,7 +97,7 @@ export async function listArticles(
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   const sql = `SELECT * FROM articles ${where}
-    ORDER BY pinned DESC, COALESCE(published_at, created_at) DESC
+    ORDER BY pinned DESC, COALESCE(source_published_at, published_at, created_at) DESC
     LIMIT ?`;
   binds.push(limit);
   const res = await env.DB.prepare(sql)
@@ -147,8 +154,9 @@ export async function createArticle(env: Env, input: ArticleInput): Promise<Arti
       id, slug, title, excerpt, content, cover_url, category, tags_json,
       source_name, source_url, author, status, pinned, sensitive,
       is_test, risk_level, pipeline_run_id, fingerprint,
-      published_at, created_at, updated_at, seo_title, seo_description, og_image
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      published_at, created_at, updated_at, seo_title, seo_description, og_image,
+      source_published_at, event_id, verification_status, cover_license
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       id,
@@ -175,6 +183,10 @@ export async function createArticle(env: Env, input: ArticleInput): Promise<Arti
       seoTitle,
       seoDescription,
       input.ogImage ?? input.coverUrl ?? null,
+      input.sourcePublishedAt ?? null,
+      input.eventId ?? null,
+      input.verificationStatus ?? 'unverified',
+      input.coverLicense ?? null,
     )
     .run();
 
@@ -203,6 +215,17 @@ export async function updateArticle(
   const seoDescription =
     patch.seoDescription !== undefined ? patch.seoDescription : current.seo_description;
   const ogImage = patch.ogImage !== undefined ? patch.ogImage : current.og_image;
+  const coverLicense =
+    patch.coverLicense !== undefined ? patch.coverLicense : current.cover_license;
+  const sourcePublishedAt =
+    patch.sourcePublishedAt !== undefined
+      ? patch.sourcePublishedAt
+      : current.source_published_at;
+  const eventId = patch.eventId !== undefined ? patch.eventId : current.event_id;
+  const verificationStatus =
+    patch.verificationStatus !== undefined
+      ? patch.verificationStatus
+      : current.verification_status;
 
   let slug = current.slug;
   if (patch.slug && patch.slug !== current.slug) {
@@ -224,7 +247,8 @@ export async function updateArticle(
     `UPDATE articles SET
       slug = ?, title = ?, excerpt = ?, content = ?, cover_url = ?, category = ?, tags_json = ?,
       source_name = ?, source_url = ?, author = ?, status = ?, pinned = ?, sensitive = ?,
-      published_at = ?, updated_at = ?, seo_title = ?, seo_description = ?, og_image = ?
+      published_at = ?, updated_at = ?, seo_title = ?, seo_description = ?, og_image = ?,
+      cover_license = ?, source_published_at = ?, event_id = ?, verification_status = ?
      WHERE id = ?`,
   )
     .bind(
@@ -246,6 +270,10 @@ export async function updateArticle(
       seoTitle || title,
       seoDescription || excerpt || title,
       ogImage || coverUrl,
+      coverLicense,
+      sourcePublishedAt,
+      eventId,
+      verificationStatus || 'unverified',
       id,
     )
     .run();
@@ -274,10 +302,20 @@ export async function retractArticle(env: Env, id: string): Promise<ArticleRecor
 export async function findByFingerprint(
   env: Env,
   fingerprint: string,
+  isTest?: boolean,
 ): Promise<ArticleRecord | null> {
+  if (isTest === undefined) {
+    return (
+      (await env.DB.prepare('SELECT * FROM articles WHERE fingerprint = ? LIMIT 1')
+        .bind(fingerprint)
+        .first<ArticleRecord>()) ?? null
+    );
+  }
   return (
-    (await env.DB.prepare('SELECT * FROM articles WHERE fingerprint = ? LIMIT 1')
-      .bind(fingerprint)
+    (await env.DB.prepare(
+      'SELECT * FROM articles WHERE fingerprint = ? AND COALESCE(is_test, 0) = ? LIMIT 1',
+    )
+      .bind(fingerprint, isTest ? 1 : 0)
       .first<ArticleRecord>()) ?? null
   );
 }

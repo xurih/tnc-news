@@ -33,6 +33,8 @@ import {
   withCors,
   xml,
 } from './http';
+import { smokeTestAi } from './services/ai-edit';
+import { cleanupTestLane } from './services/cleanup-test';
 import { runCollection } from './services/collect';
 import { runPipeline } from './services/pipeline';
 import { publishArticle } from './services/publish';
@@ -111,6 +113,24 @@ async function handlePublic(request: Request, env: Env, path: string): Promise<R
     return html(renderArticleHtml(env, toPublicArticle(env, row, true)), 200, {
       'cache-control': 'public, max-age=60',
     });
+  }
+
+  if (request.method === 'GET' && path.startsWith('/v1/public/media/')) {
+    if (!env.MEDIA) {
+      throw new EngineError(503, 'media_unavailable', 'R2 media bucket is not bound.');
+    }
+    const key = decodeURIComponent(path.slice('/v1/public/media/'.length));
+    if (!key || key.includes('..')) {
+      throw new EngineError(400, 'invalid_media_key', 'Invalid media key.');
+    }
+    const obj = await env.MEDIA.get(key);
+    if (!obj) {
+      throw new EngineError(404, 'media_not_found', 'Media object not found.');
+    }
+    const headers = new Headers();
+    obj.writeHttpMetadata(headers);
+    headers.set('cache-control', 'public, max-age=86400');
+    return new Response(obj.body, { headers });
   }
 
   return null;
@@ -206,6 +226,10 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
     return json({ ok: true, ops: await getOpsSnapshot(env) });
   }
 
+  if (request.method === 'POST' && path === '/v1/admin/ai/smoke') {
+    return json({ ok: true, result: await smokeTestAi(env) });
+  }
+
   if (request.method === 'GET' && path === '/v1/admin/articles') {
     const url = new URL(request.url);
     const status = (url.searchParams.get('status') || 'all') as ArticleInput['status'] | 'all';
@@ -259,6 +283,79 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
   if (request.method === 'POST' && path === '/v1/admin/cleanup/acceptance-test') {
     const result = await cleanupAcceptanceArticle(env);
     return json({ ok: true, result });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/cleanup/test-lane') {
+    const result = await cleanupTestLane(env);
+    return json({ ok: true, result });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/acceptance/run20') {
+    // Full test-lane pipeline: collect many due sources, edit/publish as is_test only.
+    await setSetting(env, 'pipeline_test_mode', 'true');
+    await setSetting(env, 'auto_publish_master', 'false');
+    const result = await runPipeline(env, 'test');
+    const testArticles = await listArticles(env, { includeTest: true, limit: 200 });
+    const onlyTest = testArticles.filter((a) => a.is_test === 1);
+    const publicRows = await listArticles(env, { status: 'published', includeTest: false, limit: 50 });
+    const sourceStats = await env.DB.prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM sources) AS total_sources,
+         (SELECT COUNT(*) FROM sources WHERE enabled = 1) AS enabled_sources,
+         (SELECT COUNT(*) FROM source_items WHERE is_test = 1) AS test_items,
+         (SELECT COUNT(DISTINCT source_id) FROM source_items WHERE is_test = 1) AS distinct_test_sources`,
+    ).first();
+    return json({
+      ok: true,
+      result,
+      acceptance: {
+        testArticles: onlyTest.length,
+        testPublished: onlyTest.filter((a) => a.status === 'published').length,
+        distinctTypes: [...new Set(onlyTest.map((a) => a.category))],
+        publicPublishedCount: publicRows.length,
+        sourceStats,
+      },
+    });
+  }
+
+  if (request.method === 'GET' && path === '/v1/admin/readiness') {
+    const ops = await getOpsSnapshot(env);
+    const publicRows = await listArticles(env, { status: 'published', includeTest: false, limit: 20 });
+    const testPublished = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM articles WHERE is_test = 1 AND status = 'published'`,
+    ).first<{ c: number }>();
+    const enabledSources = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM sources WHERE enabled = 1 AND COALESCE(kind,'manual') != 'manual'`,
+    ).first<{ c: number }>();
+    const localEnabled = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM sources WHERE enabled = 1 AND sector = 'local'`,
+    ).first<{ c: number }>();
+    const costPerCall = Number(await getSetting(env, 'ai_cost_per_call_usd', '0.01')) || 0.01;
+    const aiLimit = Number(await getSetting(env, 'ai_daily_limit', '200')) || 200;
+    const threadsLimit = Number(await getSetting(env, 'threads_daily_limit', '50')) || 50;
+    return json({
+      ok: true,
+      readiness: {
+        enabledSources: enabledSources?.c || 0,
+        localGovSourcesEnabled: localEnabled?.c || 0,
+        publicPublishedCount: publicRows.length,
+        lingeringTestPublished: testPublished?.c || 0,
+        pipelineTestMode: await isPipelineTestMode(env),
+        autoPublishMaster: await isAutoPublishMasterEnabled(env),
+        estimatedDailyAiCostUsd: Number((aiLimit * costPerCall).toFixed(2)),
+        estimatedDailyThreadsCap: threadsLimit,
+        goLiveConditions: [
+          'pipeline_test_mode=false',
+          'auto_publish_master=true',
+          'scheduled_publish_enabled=true',
+          'auto_collect_enabled=true',
+          'lingeringTestPublished=0',
+          'enabledSources>=20 with verified feeds',
+          'acceptance run20 success rate reviewed',
+        ],
+        ops,
+      },
+    });
   }
 
   if (request.method === 'POST' && path.startsWith('/v1/admin/social/') && path.endsWith('/delete-remote')) {
@@ -345,7 +442,18 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
     for (const [key, value] of Object.entries(body)) {
       if (boolKeys.includes(key)) {
         await setSetting(env, key, String(value) === 'true' || value === true ? 'true' : 'false');
-      } else if (['threads_daily_limit', 'ai_daily_limit', 'collect_interval_minutes'].includes(key)) {
+      } else if (
+        [
+          'threads_daily_limit',
+          'ai_daily_limit',
+          'collect_interval_minutes',
+          'threads_min_interval_sec',
+          'ai_daily_cost_limit_usd',
+          'ai_cost_per_call_usd',
+          'max_article_age_hours',
+          'min_sources_for_verify',
+        ].includes(key)
+      ) {
         await setSetting(env, key, String(Number(value) || 0));
       }
     }

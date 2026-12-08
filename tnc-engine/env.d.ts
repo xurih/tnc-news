@@ -4,6 +4,7 @@ declare namespace Cloudflare {
     JOB_QUEUE: Queue;
     ASSETS?: Fetcher;
     AI?: Ai;
+    MEDIA?: R2Bucket;
 
     THREADS_ACCESS_TOKEN?: string;
     ENGINE_ADMIN_TOKEN?: string;

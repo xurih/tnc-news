@@ -11,6 +11,7 @@ export interface EditedStory {
   riskLevel: 'normal' | 'high';
   needsReview: boolean;
   sourceAttribution: string;
+  editorMode: 'ai' | 'template';
 }
 
 interface SourceDraft {
@@ -34,24 +35,47 @@ async function assertAiQuota(env: Env): Promise<void> {
   if (day !== today) {
     await setSetting(env, 'ai_calls_day', today);
     await setSetting(env, 'ai_calls_today', '0');
+    await setSetting(env, 'ai_cost_day', today);
+    await setSetting(env, 'ai_cost_usd_today', '0');
   }
   const used = Number(await getSetting(env, 'ai_calls_today', '0')) || 0;
   const limit = Number(await getSetting(env, 'ai_daily_limit', '200')) || 200;
   if (used >= limit) {
-    throw new EngineError(429, 'ai_quota', `AI daily limit reached (${limit}).`);
+    throw new EngineError(429, 'ai_quota', `AI daily call limit reached (${limit}).`);
+  }
+
+  const costDay = await getSetting(env, 'ai_cost_day', '');
+  if (costDay !== today) {
+    await setSetting(env, 'ai_cost_day', today);
+    await setSetting(env, 'ai_cost_usd_today', '0');
+  }
+  const costUsed = Number(await getSetting(env, 'ai_cost_usd_today', '0')) || 0;
+  const costLimit = Number(await getSetting(env, 'ai_daily_cost_limit_usd', '5')) || 5;
+  if (costUsed >= costLimit) {
+    throw new EngineError(429, 'ai_cost_quota', `AI daily cost limit reached ($${costLimit}).`);
   }
 }
 
-async function bumpAiQuota(env: Env): Promise<void> {
+async function bumpAiSuccess(env: Env): Promise<void> {
   const today = todayKey();
   const day = await getSetting(env, 'ai_calls_day', '');
   if (day !== today) {
     await setSetting(env, 'ai_calls_day', today);
     await setSetting(env, 'ai_calls_today', '1');
-    return;
+  } else {
+    const used = Number(await getSetting(env, 'ai_calls_today', '0')) || 0;
+    await setSetting(env, 'ai_calls_today', String(used + 1));
   }
-  const used = Number(await getSetting(env, 'ai_calls_today', '0')) || 0;
-  await setSetting(env, 'ai_calls_today', String(used + 1));
+
+  const costDay = await getSetting(env, 'ai_cost_day', '');
+  const perCall = Number(await getSetting(env, 'ai_cost_per_call_usd', '0.01')) || 0.01;
+  if (costDay !== today) {
+    await setSetting(env, 'ai_cost_day', today);
+    await setSetting(env, 'ai_cost_usd_today', String(perCall));
+  } else {
+    const costUsed = Number(await getSetting(env, 'ai_cost_usd_today', '0')) || 0;
+    await setSetting(env, 'ai_cost_usd_today', String(Number((costUsed + perCall).toFixed(4))));
+  }
 }
 
 function heuristicEdit(draft: SourceDraft): EditedStory {
@@ -60,6 +84,9 @@ function heuristicEdit(draft: SourceDraft): EditedStory {
     (/地震|颱風|豪雨|警報|災害/.test(draft.title) ? '即時' : null) ||
     (/交通|公路|鐵道|航班/.test(draft.title) ? '生活' : null) ||
     (/證券|股市|上市|交易/.test(draft.title) ? '生活' : null) ||
+    (/科技|AI|半導體|資安/.test(draft.title) ? '科技' : null) ||
+    (/棒球|籃球|奧運|世錦|中華隊/.test(draft.title) ? '體育' : null) ||
+    (/電影|影集|演唱會|娛樂/.test(draft.title) ? '娛樂' : null) ||
     '社會';
 
   const title = draft.title.replace(/\s+/g, ' ').trim().slice(0, 70);
@@ -86,6 +113,7 @@ function heuristicEdit(draft: SourceDraft): EditedStory {
     riskLevel,
     needsReview: riskLevel === 'high',
     sourceAttribution: attribution,
+    editorMode: 'template',
   };
 }
 
@@ -100,11 +128,19 @@ function extractJson(text: string): Partial<EditedStory> | null {
 }
 
 export async function editStoryWithAi(env: Env, draft: SourceDraft): Promise<EditedStory> {
-  await assertAiQuota(env);
-
+  // Template path when AI unavailable or over quota — never counted as AI success.
   if (!env.AI) {
     const fallback = heuristicEdit(draft);
-    await bumpMetric(env, 'ai_edited', 1);
+    await bumpMetric(env, 'template_edited', 1);
+    return fallback;
+  }
+
+  try {
+    await assertAiQuota(env);
+  } catch {
+    const fallback = heuristicEdit(draft);
+    await bumpMetric(env, 'template_edited', 1);
+    await bumpMetric(env, 'ai_quota_blocked', 1);
     return fallback;
   }
 
@@ -127,35 +163,91 @@ export async function editStoryWithAi(env: Env, draft: SourceDraft): Promise<Edi
 原始摘要：${draft.summary || '無'}`;
 
   try {
-    const result = (await env.AI.run('@cf/meta/llama-3.1-8b-instruct', {
-      messages: [
-        { role: 'system', content: 'You are a careful Taiwanese news desk editor. Output JSON only.' },
-        { role: 'user', content: prompt },
-      ],
-      max_tokens: 900,
-    })) as { response?: string };
+    const rawText = await runWorkersAiText(env, prompt);
+    const parsed = extractJson(rawText);
+    if (!parsed?.title || !parsed?.content) {
+      // AI responded but unusable → template fallback, not AI success.
+      await bumpMetric(env, 'ai_failed', 1);
+      await bumpMetric(env, 'template_edited', 1);
+      return heuristicEdit(draft);
+    }
 
-    await bumpAiQuota(env);
-    const parsed = extractJson(result.response || '');
+    await bumpAiSuccess(env);
     const fallback = heuristicEdit(draft);
     const edited: EditedStory = {
-      title: (parsed?.title || fallback.title).trim().slice(0, 70),
-      excerpt: (parsed?.excerpt || fallback.excerpt).trim().slice(0, 180),
-      content: (parsed?.content || fallback.content).trim(),
-      category: CATEGORIES.includes(parsed?.category as (typeof CATEGORIES)[number])
-        ? (parsed?.category as string)
+      title: parsed.title.trim().slice(0, 70),
+      excerpt: (parsed.excerpt || fallback.excerpt).trim().slice(0, 180),
+      content: parsed.content.trim(),
+      category: CATEGORIES.includes(parsed.category as (typeof CATEGORIES)[number])
+        ? (parsed.category as string)
         : fallback.category,
-      tags: Array.isArray(parsed?.tags) ? parsed!.tags!.map(String).slice(0, 8) : fallback.tags,
-      riskLevel: parsed?.riskLevel === 'high' ? 'high' : fallback.riskLevel,
-      needsReview: Boolean(parsed?.needsReview) || fallback.needsReview,
-      sourceAttribution: (parsed?.sourceAttribution || fallback.sourceAttribution).trim(),
+      tags: Array.isArray(parsed.tags) ? parsed.tags.map(String).slice(0, 8) : fallback.tags,
+      riskLevel: parsed.riskLevel === 'high' ? 'high' : fallback.riskLevel,
+      needsReview: Boolean(parsed.needsReview) || fallback.needsReview,
+      sourceAttribution: (parsed.sourceAttribution || fallback.sourceAttribution).trim(),
+      editorMode: 'ai',
     };
     await bumpMetric(env, 'ai_edited', 1);
     return edited;
   } catch {
-    await bumpAiQuota(env);
-    const fallback = heuristicEdit(draft);
-    await bumpMetric(env, 'ai_edited', 1);
-    return fallback;
+    await bumpMetric(env, 'ai_failed', 1);
+    await bumpMetric(env, 'template_edited', 1);
+    return heuristicEdit(draft);
+  }
+}
+
+function coerceAiText(result: unknown): string {
+  if (typeof result === 'string') return result;
+  if (!result || typeof result !== 'object') return '';
+  const obj = result as Record<string, unknown>;
+  if (typeof obj.response === 'string') return obj.response;
+  if (typeof obj.text === 'string') return obj.text;
+  if (typeof obj.result === 'string') return obj.result;
+  return '';
+}
+
+async function runWorkersAiText(env: Env, prompt: string): Promise<string> {
+  if (!env.AI) throw new Error('AI binding missing');
+  const input = {
+    messages: [
+      { role: 'system', content: 'You are a careful Taiwanese news desk editor. Output JSON only.' },
+      { role: 'user', content: prompt },
+    ],
+    max_tokens: 900,
+  };
+  // Prefer small/fast catalog models; older 3.1/3.0 instruct IDs are deprecated.
+  const models = [
+    '@cf/meta/llama-3.2-3b-instruct',
+    '@cf/meta/llama-3.2-1b-instruct',
+    '@cf/meta/llama-4-scout-17b-16e-instruct',
+  ];
+  const errors: string[] = [];
+  for (const model of models) {
+    try {
+      const result = await (env.AI as { run: (m: string, i: unknown) => Promise<unknown> }).run(
+        model,
+        input,
+      );
+      const text = coerceAiText(result);
+      if (text.trim()) return text;
+      errors.push(`${model}: empty response`);
+    } catch (error) {
+      errors.push(`${model}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  throw new Error(errors.join(' | '));
+}
+
+export async function smokeTestAi(env: Env): Promise<Record<string, unknown>> {
+  if (!env.AI) return { ok: false, reason: 'ai_binding_missing' };
+  try {
+    const text = await runWorkersAiText(
+      env,
+      '只輸出 JSON：{"title":"測試標題","excerpt":"摘要","content":"內文一段","category":"社會","tags":["測試"],"riskLevel":"normal","needsReview":false,"sourceAttribution":"TNC"}',
+    );
+    const parsed = extractJson(text);
+    return { ok: Boolean(parsed?.title), parsed, sample: text.slice(0, 300) };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }

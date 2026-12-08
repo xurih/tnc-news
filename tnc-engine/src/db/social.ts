@@ -84,7 +84,7 @@ export async function markSocialPosted(
   env: Env,
   id: string,
   externalId: string,
-  externalUrl: string,
+  externalUrl: string | null,
   payloadText: string,
 ): Promise<void> {
   await env.DB.prepare(

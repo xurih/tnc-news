@@ -26,6 +26,12 @@
       "migrations_dir": "migrations"
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "tnc-news-media"
+    }
+  ],
   "queues": {
     "producers": [
       {
