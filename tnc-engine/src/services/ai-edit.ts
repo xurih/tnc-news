@@ -1,6 +1,8 @@
 import { bumpMetric } from '../db/metrics';
-import { getSetting, setSetting } from '../db/settings';
-import { EngineError, type Env } from '../env';
+import { getSetting } from '../db/settings';
+import type { Env } from '../env';
+import { gatewayComplete } from './ai-gateway';
+import { AiQuotaPausedError } from './ai-gateway/types';
 
 export interface EditedStory {
   title: string;
@@ -12,6 +14,14 @@ export interface EditedStory {
   needsReview: boolean;
   sourceAttribution: string;
   editorMode: 'ai' | 'template';
+  provider?: string;
+  model?: string;
+  usage?: {
+    promptTokens: number;
+    completionTokens: number;
+    neurons: number;
+    costUsd: number;
+  };
 }
 
 interface SourceDraft {
@@ -25,58 +35,7 @@ interface SourceDraft {
 
 const CATEGORIES = ['即時', '社會', '國際', '科技', '娛樂', '體育', '生活'] as const;
 
-function todayKey(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-async function assertAiQuota(env: Env): Promise<void> {
-  const day = await getSetting(env, 'ai_calls_day', '');
-  const today = todayKey();
-  if (day !== today) {
-    await setSetting(env, 'ai_calls_day', today);
-    await setSetting(env, 'ai_calls_today', '0');
-    await setSetting(env, 'ai_cost_day', today);
-    await setSetting(env, 'ai_cost_usd_today', '0');
-  }
-  const used = Number(await getSetting(env, 'ai_calls_today', '0')) || 0;
-  const limit = Number(await getSetting(env, 'ai_daily_limit', '200')) || 200;
-  if (used >= limit) {
-    throw new EngineError(429, 'ai_quota', `AI daily call limit reached (${limit}).`);
-  }
-
-  const costDay = await getSetting(env, 'ai_cost_day', '');
-  if (costDay !== today) {
-    await setSetting(env, 'ai_cost_day', today);
-    await setSetting(env, 'ai_cost_usd_today', '0');
-  }
-  const costUsed = Number(await getSetting(env, 'ai_cost_usd_today', '0')) || 0;
-  const costLimit = Number(await getSetting(env, 'ai_daily_cost_limit_usd', '5')) || 5;
-  if (costUsed >= costLimit) {
-    throw new EngineError(429, 'ai_cost_quota', `AI daily cost limit reached ($${costLimit}).`);
-  }
-}
-
-async function bumpAiSuccess(env: Env): Promise<void> {
-  const today = todayKey();
-  const day = await getSetting(env, 'ai_calls_day', '');
-  if (day !== today) {
-    await setSetting(env, 'ai_calls_day', today);
-    await setSetting(env, 'ai_calls_today', '1');
-  } else {
-    const used = Number(await getSetting(env, 'ai_calls_today', '0')) || 0;
-    await setSetting(env, 'ai_calls_today', String(used + 1));
-  }
-
-  const costDay = await getSetting(env, 'ai_cost_day', '');
-  const perCall = Number(await getSetting(env, 'ai_cost_per_call_usd', '0.01')) || 0.01;
-  if (costDay !== today) {
-    await setSetting(env, 'ai_cost_day', today);
-    await setSetting(env, 'ai_cost_usd_today', String(perCall));
-  } else {
-    const costUsed = Number(await getSetting(env, 'ai_cost_usd_today', '0')) || 0;
-    await setSetting(env, 'ai_cost_usd_today', String(Number((costUsed + perCall).toFixed(4))));
-  }
-}
+export { AiQuotaPausedError };
 
 function heuristicEdit(draft: SourceDraft): EditedStory {
   const category =
@@ -127,24 +86,8 @@ function extractJson(text: string): Partial<EditedStory> | null {
   }
 }
 
-export async function editStoryWithAi(env: Env, draft: SourceDraft): Promise<EditedStory> {
-  // Template path when AI unavailable or over quota — never counted as AI success.
-  if (!env.AI) {
-    const fallback = heuristicEdit(draft);
-    await bumpMetric(env, 'template_edited', 1);
-    return fallback;
-  }
-
-  try {
-    await assertAiQuota(env);
-  } catch {
-    const fallback = heuristicEdit(draft);
-    await bumpMetric(env, 'template_edited', 1);
-    await bumpMetric(env, 'ai_quota_blocked', 1);
-    return fallback;
-  }
-
-  const prompt = `你是 TNC NEWS（台灣網路觀察新聞網）編輯。請把下列政府／授權公開資料改寫成繁體中文新聞草稿。
+function buildPrompt(draft: SourceDraft): string {
+  return `你是 TNC NEWS（台灣網路觀察新聞網）編輯。請把下列政府／授權公開資料改寫成繁體中文新聞草稿。
 規則：
 1. 正式新聞媒體語氣，避免「作為AI」「值得注意的是」「總而言之」等慣用語。
 2. 不可捏造未出現在來源中的事實、數據、引言。
@@ -161,18 +104,36 @@ export async function editStoryWithAi(env: Env, draft: SourceDraft): Promise<Edi
 來源網址：${draft.url || '無'}
 原始標題：${draft.title}
 原始摘要：${draft.summary || '無'}`;
+}
+
+/**
+ * AI edit via multi-provider gateway.
+ * On free-quota pause: throws AiQuotaPausedError so pipeline keeps the queue (no paid spend).
+ * On provider failure: optional template only when pause_on_quota is not forcing hold.
+ */
+export async function editStoryWithAi(env: Env, draft: SourceDraft): Promise<EditedStory> {
+  const pauseOnQuota = (await getSetting(env, 'ai_pause_on_quota', 'true')) !== 'false';
 
   try {
-    const rawText = await runWorkersAiText(env, prompt);
-    const parsed = extractJson(rawText);
+    const result = await gatewayComplete(env, {
+      messages: [
+        {
+          role: 'system',
+          content: 'You are a careful Taiwanese news desk editor. Output JSON only in Traditional Chinese.',
+        },
+        { role: 'user', content: buildPrompt(draft) },
+      ],
+      maxTokens: 900,
+      temperature: 0.2,
+    });
+
+    const parsed = extractJson(result.text);
     if (!parsed?.title || !parsed?.content) {
-      // AI responded but unusable → template fallback, not AI success.
       await bumpMetric(env, 'ai_failed', 1);
       await bumpMetric(env, 'template_edited', 1);
       return heuristicEdit(draft);
     }
 
-    await bumpAiSuccess(env);
     const fallback = heuristicEdit(draft);
     const edited: EditedStory = {
       title: parsed.title.trim().slice(0, 70),
@@ -186,68 +147,120 @@ export async function editStoryWithAi(env: Env, draft: SourceDraft): Promise<Edi
       needsReview: Boolean(parsed.needsReview) || fallback.needsReview,
       sourceAttribution: (parsed.sourceAttribution || fallback.sourceAttribution).trim(),
       editorMode: 'ai',
+      provider: result.provider,
+      model: result.model,
+      usage: {
+        promptTokens: result.usage.promptTokens,
+        completionTokens: result.usage.completionTokens,
+        neurons: result.usage.neurons,
+        costUsd: result.usage.costUsd,
+      },
     };
     await bumpMetric(env, 'ai_edited', 1);
     return edited;
-  } catch {
+  } catch (error) {
+    if (error instanceof AiQuotaPausedError) {
+      await bumpMetric(env, 'ai_quota_paused', 1);
+      if (pauseOnQuota) throw error;
+      await bumpMetric(env, 'template_edited', 1);
+      return heuristicEdit(draft);
+    }
     await bumpMetric(env, 'ai_failed', 1);
     await bumpMetric(env, 'template_edited', 1);
     return heuristicEdit(draft);
   }
 }
 
-function coerceAiText(result: unknown): string {
-  if (typeof result === 'string') return result;
-  if (!result || typeof result !== 'object') return '';
-  const obj = result as Record<string, unknown>;
-  if (typeof obj.response === 'string') return obj.response;
-  if (typeof obj.text === 'string') return obj.text;
-  if (typeof obj.result === 'string') return obj.result;
-  return '';
+export async function smokeTestAi(env: Env): Promise<Record<string, unknown>> {
+  try {
+    const result = await gatewayComplete(env, {
+      messages: [
+        { role: 'system', content: 'Output JSON only.' },
+        {
+          role: 'user',
+          content:
+            '只輸出 JSON：{"title":"測試標題","excerpt":"摘要","content":"內文一段","category":"社會","tags":["測試"],"riskLevel":"normal","needsReview":false,"sourceAttribution":"TNC"}',
+        },
+      ],
+      maxTokens: 400,
+    });
+    const parsed = extractJson(result.text);
+    return {
+      ok: Boolean(parsed?.title),
+      provider: result.provider,
+      model: result.model,
+      usage: result.usage,
+      parsed,
+      sample: result.text.slice(0, 400),
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+      code: error instanceof AiQuotaPausedError ? error.code : undefined,
+    };
+  }
 }
 
-async function runWorkersAiText(env: Env, prompt: string): Promise<string> {
-  if (!env.AI) throw new Error('AI binding missing');
-  const input = {
-    messages: [
-      { role: 'system', content: 'You are a careful Taiwanese news desk editor. Output JSON only.' },
-      { role: 'user', content: prompt },
-    ],
-    max_tokens: 900,
+/** Dedicated Qwen Traditional Chinese news edit quality probe. */
+export async function testQwenNewsEdit(env: Env): Promise<Record<string, unknown>> {
+  const draft: SourceDraft = {
+    title: '中央氣象署發布陸上強風特報 北部沿海慎防',
+    summary:
+      '中央氣象署表示，受東北季風影響，今日北部及東北部沿海空曠地區有強陣風，請民眾注意安全。此為公開氣象資訊摘要，供編輯品質測試使用。',
+    url: 'https://www.cwa.gov.tw/',
+    sourceName: '中央氣象署',
+    license: '政府資料開放授權條款-第1版',
+    categoryHint: '即時',
   };
-  // Prefer small/fast catalog models; older 3.1/3.0 instruct IDs are deprecated.
-  const models = [
-    '@cf/meta/llama-3.2-3b-instruct',
-    '@cf/meta/llama-3.2-1b-instruct',
-    '@cf/meta/llama-4-scout-17b-16e-instruct',
-  ];
-  const errors: string[] = [];
+
+  const models = ['@cf/qwen/qwen3-30b-a3b-fp8', '@cf/qwen/qwen3.8-27b'];
+  const attempts: Array<Record<string, unknown>> = [];
+
   for (const model of models) {
     try {
-      const result = await (env.AI as { run: (m: string, i: unknown) => Promise<unknown> }).run(
+      const result = await gatewayComplete(env, {
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a careful Taiwanese news desk editor. Output JSON only in Traditional Chinese.',
+          },
+          { role: 'user', content: buildPrompt(draft) },
+        ],
+        maxTokens: 900,
         model,
-        input,
-      );
-      const text = coerceAiText(result);
-      if (text.trim()) return text;
-      errors.push(`${model}: empty response`);
+      });
+      const parsed = extractJson(result.text);
+      const traditionalHits = (result.text.match(/[\u4e00-\u9fff]/g) || []).length;
+      const simplifiedOnly =
+        /[后发门车网络]/u.test(result.text) && !/後|發|門|車|網路/.test(result.text);
+      const report = {
+        ok: Boolean(parsed?.title && parsed?.content),
+        provider: result.provider,
+        model: result.model,
+        usage: result.usage,
+        traditionalCharCount: traditionalHits,
+        likelySimplifiedLeak: simplifiedOnly,
+        parsed,
+        sample: result.text.slice(0, 500),
+      };
+      attempts.push(report);
+      if (report.ok) return { ...report, attempts };
     } catch (error) {
-      errors.push(`${model}: ${error instanceof Error ? error.message : String(error)}`);
+      attempts.push({
+        ok: false,
+        model,
+        error: error instanceof Error ? error.message : String(error),
+        code: error instanceof AiQuotaPausedError ? error.code : undefined,
+      });
     }
   }
-  throw new Error(errors.join(' | '));
-}
 
-export async function smokeTestAi(env: Env): Promise<Record<string, unknown>> {
-  if (!env.AI) return { ok: false, reason: 'ai_binding_missing' };
-  try {
-    const text = await runWorkersAiText(
-      env,
-      '只輸出 JSON：{"title":"測試標題","excerpt":"摘要","content":"內文一段","category":"社會","tags":["測試"],"riskLevel":"normal","needsReview":false,"sourceAttribution":"TNC"}',
-    );
-    const parsed = extractJson(text);
-    return { ok: Boolean(parsed?.title), parsed, sample: text.slice(0, 300) };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
+  return {
+    ok: false,
+    requestedPrimary: '@cf/qwen/qwen3-30b-a3b-fp8',
+    note: 'qwen3-30b-a3b-fp8 may be deprecated on this account; see attempts for alternatives.',
+    attempts,
+  };
 }

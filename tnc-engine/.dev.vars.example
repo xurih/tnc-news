@@ -3,3 +3,10 @@ THREADS_ACCESS_TOKEN=
 ENGINE_ADMIN_TOKEN=
 # Optional override; leave empty to resolve via Threads /me
 THREADS_USER_ID=
+
+# Optional AI provider secrets — enable only after terms/eligibility confirmed.
+# Do not use multiple accounts/keys to bypass provider limits.
+GROQ_API_KEY=
+NVIDIA_API_KEY=
+OPENROUTER_API_KEY=
+GEMINI_API_KEY=

@@ -4,7 +4,7 @@ import { bumpMetric } from '../db/metrics';
 import { getSetting, isEmergencyStopped, setSetting } from '../db/settings';
 import type { Env } from '../env';
 import { newId, nowIso } from '../http';
-import { editStoryWithAi } from './ai-edit';
+import { AiQuotaPausedError, editStoryWithAi } from './ai-edit';
 import { runCollection } from './collect';
 import { resolveCoverImage } from './media';
 import { publishArticle } from './publish';
@@ -78,6 +78,7 @@ export async function runPipeline(
     reviewHeld: 0,
     staleSkipped: 0,
     unverifiedHeld: 0,
+    aiPaused: 0,
   };
 
   try {
@@ -92,8 +93,9 @@ export async function runPipeline(
     // Only process items in the same isolation lane.
     const pending = await env.DB.prepare(
       `SELECT * FROM source_items
-       WHERE status = 'new' AND is_test = ?
-       ORDER BY COALESCE(published_at, fetched_at) DESC
+       WHERE status IN ('new', 'awaiting_ai') AND is_test = ?
+       ORDER BY CASE status WHEN 'awaiting_ai' THEN 0 ELSE 1 END,
+                COALESCE(published_at, fetched_at) DESC
        LIMIT 24`,
     )
       .bind(mode === 'test' ? 1 : 0)
@@ -160,14 +162,34 @@ export async function runPipeline(
           { minSources },
         );
 
-        const edited = await editStoryWithAi(env, {
-          title: item.title,
-          summary: item.summary || '',
-          url: item.url,
-          sourceName: meta.name,
-          license: meta.license,
-          categoryHint: meta.category_hint,
-        });
+        let edited;
+        try {
+          edited = await editStoryWithAi(env, {
+            title: item.title,
+            summary: item.summary || '',
+            url: item.url,
+            sourceName: meta.name,
+            license: meta.license,
+            categoryHint: meta.category_hint,
+          });
+        } catch (error) {
+          if (error instanceof AiQuotaPausedError) {
+            // Keep item queued; do not mark failed and do not incur paid AI spend.
+            stats.aiPaused += 1;
+            await bumpMetric(env, `${metricPrefix}ai_paused`, 1);
+            await env.DB.prepare(
+              `UPDATE source_items SET status = 'awaiting_ai', updated_at = ? WHERE id = ?`,
+            )
+              .bind(nowIso(), item.id)
+              .run();
+            await writeJobRun(env, 'ai_quota_paused', 'paused', {
+              itemId: item.id,
+              message: error.message,
+            });
+            break;
+          }
+          throw error;
+        }
         stats.edited += 1;
         if (edited.editorMode === 'ai') stats.aiEdited += 1;
         else stats.templateEdited += 1;
@@ -288,6 +310,7 @@ export async function runPipeline(
           reviewHeld: stats.reviewHeld,
           staleSkipped: stats.staleSkipped,
           unverifiedHeld: stats.unverifiedHeld,
+          aiPaused: stats.aiPaused,
           aiEdited: stats.aiEdited,
           templateEdited: stats.templateEdited,
           merged: stats.merged,

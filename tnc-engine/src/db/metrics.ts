@@ -1,4 +1,6 @@
 import type { Env } from '../env';
+import { getAiGatewayStatus } from '../services/ai-gateway';
+import { parseNumberSetting } from '../services/ai-gateway/quota';
 import { getSetting } from './settings';
 
 function todayKey(): string {
@@ -51,20 +53,20 @@ export async function getOpsSnapshot(env: Env): Promise<Record<string, unknown>>
   const nextAt = await getSetting(env, 'next_pipeline_at', '');
   const lastRunAt = await getSetting(env, 'last_pipeline_run_at', '');
   const lastStatus = await getSetting(env, 'last_pipeline_status', '');
-  const aiDay = await getSetting(env, 'ai_calls_day', '');
-  const aiUsed =
-    aiDay === todayKey() ? Number(await getSetting(env, 'ai_calls_today', '0')) || 0 : 0;
-  const aiLimit = Number(await getSetting(env, 'ai_daily_limit', '200')) || 200;
-  const costDay = await getSetting(env, 'ai_cost_day', '');
-  const aiCostUsed =
-    costDay === todayKey() ? Number(await getSetting(env, 'ai_cost_usd_today', '0')) || 0 : 0;
-  const aiCostLimit = Number(await getSetting(env, 'ai_daily_cost_limit_usd', '5')) || 5;
+  const gateway = await getAiGatewayStatus(env);
+  const aiUsed = gateway.quota.callsCommitted;
+  const aiLimit = gateway.quota.callsLimit;
+  const aiCostUsed = gateway.quota.costCommittedUsd;
+  const aiCostLimit = gateway.quota.costLimitUsd;
   const threadsUsed =
     (await getSetting(env, 'threads_posts_day', '')) === todayKey()
-      ? Number(await getSetting(env, 'threads_posts_today', '0')) || 0
+      ? parseNumberSetting(await getSetting(env, 'threads_posts_today', '0'), 0)
       : 0;
-  const threadsLimit = Number(await getSetting(env, 'threads_daily_limit', '50')) || 50;
-  const threadsMinInterval = Number(await getSetting(env, 'threads_min_interval_sec', '120')) || 120;
+  const threadsLimit = parseNumberSetting(await getSetting(env, 'threads_daily_limit', '50'), 50);
+  const threadsMinInterval = parseNumberSetting(
+    await getSetting(env, 'threads_min_interval_sec', '120'),
+    120,
+  );
 
   return {
     today: {
@@ -73,6 +75,7 @@ export async function getOpsSnapshot(env: Env): Promise<Record<string, unknown>>
       aiEdited: metrics.ai_edited || 0,
       templateEdited: metrics.template_edited || 0,
       aiFailed: metrics.ai_failed || 0,
+      aiPaused: metrics.ai_quota_paused || 0,
       published: metrics.published || 0,
       testPublished: metrics.test_published || 0,
       threadsPosted: metrics.threads_posted || 0,
@@ -80,24 +83,36 @@ export async function getOpsSnapshot(env: Env): Promise<Record<string, unknown>>
       failed: metrics.failed || 0,
       staleSkipped: metrics.stale_skipped || 0,
       unverifiedHeld: metrics.unverified_held || 0,
+      aiPromptTokens: gateway.today.promptTokens,
+      aiCompletionTokens: gateway.today.completionTokens,
+      aiNeurons: gateway.today.neurons,
+      aiSuccessRate: gateway.today.successRate,
     },
     quotas: {
       aiUsed,
       aiLimit,
-      aiRemaining: Math.max(aiLimit - aiUsed, 0),
+      aiRemaining: gateway.quota.callsRemaining,
       aiCostUsdToday: aiCostUsed,
       aiCostLimitUsd: aiCostLimit,
-      aiCostRemainingUsd: Math.max(Number((aiCostLimit - aiCostUsed).toFixed(4)), 0),
+      aiCostRemainingUsd: gateway.quota.costRemainingUsd,
+      aiNeuronsUsed: gateway.quota.neuronsCommitted,
+      aiNeuronsLimit: gateway.quota.neuronsLimit,
+      aiNeuronsRemaining: gateway.quota.neuronsRemaining,
+      freeOnlyMode: gateway.freeOnlyMode,
       threadsUsed,
       threadsLimit,
       threadsRemaining: Math.max(threadsLimit - threadsUsed, 0),
       threadsMinIntervalSec: threadsMinInterval,
     },
+    aiGateway: gateway,
     schedule: {
       nextPipelineAt: nextAt || null,
       lastPipelineRunAt: lastRunAt || null,
       lastPipelineStatus: lastStatus || null,
-      collectIntervalMinutes: Number(await getSetting(env, 'collect_interval_minutes', '5')) || 5,
+      collectIntervalMinutes: parseNumberSetting(
+        await getSetting(env, 'collect_interval_minutes', '5'),
+        5,
+      ),
       autoCollectEnabled: (await getSetting(env, 'auto_collect_enabled', 'false')) === 'true',
       autoPublishMaster: (await getSetting(env, 'auto_publish_master', 'false')) === 'true',
       pipelineTestMode: (await getSetting(env, 'pipeline_test_mode', 'true')) === 'true',

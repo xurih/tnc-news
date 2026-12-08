@@ -10,6 +10,12 @@ declare namespace Cloudflare {
     ENGINE_ADMIN_TOKEN?: string;
     THREADS_USER_ID?: string;
 
+    /** Optional multi-provider AI gateway secrets (never commit values). */
+    GROQ_API_KEY?: string;
+    NVIDIA_API_KEY?: string;
+    OPENROUTER_API_KEY?: string;
+    GEMINI_API_KEY?: string;
+
     SITE_PUBLIC_URL: string;
     BRAND_NAME: string;
     BRAND_HANDLE: string;

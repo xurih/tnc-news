@@ -33,7 +33,9 @@ import {
   withCors,
   xml,
 } from './http';
-import { smokeTestAi } from './services/ai-edit';
+import { smokeTestAi, testQwenNewsEdit } from './services/ai-edit';
+import { getAiGatewayStatus, updateAiGatewaySettings } from './services/ai-gateway';
+import { parseNumberSetting } from './services/ai-gateway/quota';
 import { cleanupTestLane } from './services/cleanup-test';
 import { runCollection } from './services/collect';
 import { runPipeline } from './services/pipeline';
@@ -230,6 +232,50 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
     return json({ ok: true, result: await smokeTestAi(env) });
   }
 
+  if (request.method === 'POST' && path === '/v1/admin/ai/test-qwen') {
+    return json({ ok: true, result: await testQwenNewsEdit(env) });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/ai/probe-model') {
+    const body = await readJsonBody<{ model?: string }>(request);
+    const model = (body.model || '@cf/meta/llama-4-scout-17b-16e-instruct').trim();
+    if (!env.AI) return json({ ok: false, error: 'AI binding missing' }, 503);
+    try {
+      const raw = await (env.AI as { run: (m: string, i: unknown) => Promise<unknown> }).run(model, {
+        messages: [
+          { role: 'system', content: 'Reply with one short Traditional Chinese sentence.' },
+          { role: 'user', content: '用一句話說明今天適合出門注意什麼。' },
+        ],
+        max_tokens: 80,
+      });
+      const keys =
+        raw && typeof raw === 'object' ? Object.keys(raw as object) : [typeof raw];
+      return json({
+        ok: true,
+        model,
+        keys,
+        preview: JSON.stringify(raw).slice(0, 800),
+      });
+    } catch (error) {
+      return json({
+        ok: false,
+        model,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  if (request.method === 'GET' && path === '/v1/admin/ai/gateway') {
+    return json({ ok: true, gateway: await getAiGatewayStatus(env) });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/ai/gateway') {
+    const body = await readJsonBody<Record<string, string | boolean | number>>(request);
+    const gateway = await updateAiGatewaySettings(env, body);
+    await writeAudit(env, 'ai_gateway_settings_updated', body, 'admin');
+    return json({ ok: true, gateway });
+  }
+
   if (request.method === 'GET' && path === '/v1/admin/articles') {
     const url = new URL(request.url);
     const status = (url.searchParams.get('status') || 'all') as ArticleInput['status'] | 'all';
@@ -330,9 +376,8 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
     const localEnabled = await env.DB.prepare(
       `SELECT COUNT(*) AS c FROM sources WHERE enabled = 1 AND sector = 'local'`,
     ).first<{ c: number }>();
-    const costPerCall = Number(await getSetting(env, 'ai_cost_per_call_usd', '0.01')) || 0.01;
-    const aiLimit = Number(await getSetting(env, 'ai_daily_limit', '200')) || 200;
-    const threadsLimit = Number(await getSetting(env, 'threads_daily_limit', '50')) || 50;
+    const gateway = await getAiGatewayStatus(env);
+    const threadsLimit = parseNumberSetting(await getSetting(env, 'threads_daily_limit', '50'), 50);
     return json({
       ok: true,
       readiness: {
@@ -342,8 +387,16 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
         lingeringTestPublished: testPublished?.c || 0,
         pipelineTestMode: await isPipelineTestMode(env),
         autoPublishMaster: await isAutoPublishMasterEnabled(env),
-        estimatedDailyAiCostUsd: Number((aiLimit * costPerCall).toFixed(2)),
+        freeOnlyMode: gateway.freeOnlyMode,
+        // Under FREE_ONLY_MODE expected paid AI cost is $0; usage is neurons/tokens within free tier.
+        estimatedDailyAiCostUsd: gateway.freeOnlyMode ? 0 : gateway.quota.costLimitUsd,
         estimatedDailyThreadsCap: threadsLimit,
+        aiGateway: {
+          primaryModel: gateway.primaryModel,
+          neuronsRemaining: gateway.quota.neuronsRemaining,
+          todayCostUsd: gateway.today.costUsd,
+          successRate: gateway.today.successRate,
+        },
         goLiveConditions: [
           'pipeline_test_mode=false',
           'auto_publish_master=true',
@@ -352,6 +405,7 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
           'lingeringTestPublished=0',
           'enabledSources>=20 with verified feeds',
           'acceptance run20 success rate reviewed',
+          'free_only_mode reviewed (default true = $0 AI API spend)',
         ],
         ops,
       },
@@ -438,6 +492,8 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       'auto_collect_enabled',
       'auto_publish_master',
       'pipeline_test_mode',
+      'free_only_mode',
+      'ai_pause_on_quota',
     ];
     for (const [key, value] of Object.entries(body)) {
       if (boolKeys.includes(key)) {
@@ -449,12 +505,14 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
           'collect_interval_minutes',
           'threads_min_interval_sec',
           'ai_daily_cost_limit_usd',
-          'ai_cost_per_call_usd',
+          'workers_ai_daily_neuron_limit',
           'max_article_age_hours',
           'min_sources_for_verify',
         ].includes(key)
       ) {
-        await setSetting(env, key, String(Number(value) || 0));
+        // Preserve explicit 0 (e.g. ai_daily_cost_limit_usd=0 means no paid spend).
+        const n = Number(value);
+        await setSetting(env, key, Number.isFinite(n) ? String(n) : '0');
       }
     }
     await writeAudit(env, 'settings_updated', body, 'admin');

@@ -63,7 +63,7 @@
         <div class="card"><h3>正式發布</h3><div class="value">${today.published || 0}</div></div>
         <div class="card"><h3>Threads 發文</h3><div class="value">${today.threadsPosted || 0}</div></div>
         <div class="card"><h3>重複攔截</h3><div class="value">${today.deduped || 0}</div></div>
-        <div class="card"><h3>AI 剩餘／成本</h3><div class="value" style="font-size:.95rem">${quotas.aiRemaining ?? '—'} · $${quotas.aiCostUsdToday ?? 0}/${quotas.aiCostLimitUsd ?? 5}</div></div>
+        <div class="card"><h3>AI Neurons／成本</h3><div class="value" style="font-size:.95rem">${Number(quotas.aiNeuronsRemaining ?? 0).toFixed(0)} · $${Number(quotas.aiCostUsdToday ?? 0).toFixed(4)}（${quotas.freeOnlyMode ? 'FREE' : 'PAID OK'}）</div></div>
         <div class="card"><h3>Threads 剩餘</h3><div class="value">${quotas.threadsRemaining ?? '—'}</div></div>
         <div class="card"><h3>下次執行</h3><div class="value" style="font-size:.95rem">${esc(schedule.nextPipelineAt || '未排程')}</div></div>
       </div>
@@ -247,23 +247,121 @@
   }
 
   async function renderAi() {
-    const ops = await api('/v1/admin/ops');
-    const q = (ops.ops && ops.ops.quotas) || {};
+    const data = await api('/v1/admin/ai/gateway');
+    const g = data.gateway || {};
+    const q = g.quota || {};
+    const t = g.today || {};
+    const providers = g.providers || [];
     viewEl.innerHTML = `<div class="card stack">
-      <h3>AI 編輯中心</h3>
-      <p class="muted">Cloudflare Workers AI：分類、標題、摘要、內文與來源標註。正式媒體語氣，禁止捏造與未授權圖片。</p>
-      <div class="notice">今日 AI 用量：${q.aiUsed || 0} / ${q.aiLimit || 0}（剩餘 ${q.aiRemaining || 0}）</div>
+      <h3>AI 供應商 Gateway</h3>
+      <p class="muted">預設 FREE_ONLY_MODE：優先 Workers AI 免費 Neurons，額度用完暫停編輯並保留佇列，禁止自動產生付費費用。不得以多帳號／多 Key 規避限制。</p>
+      <div class="grid">
+        <div class="card"><h3>FREE_ONLY</h3><div class="value">${g.freeOnlyMode ? 'ON' : 'OFF'}</div></div>
+        <div class="card"><h3>Neurons 剩餘</h3><div class="value" style="font-size:1rem">${Number(q.neuronsRemaining || 0).toFixed(1)} / ${q.neuronsLimit || 0}</div></div>
+        <div class="card"><h3>今日 Token</h3><div class="value" style="font-size:1rem">${(t.promptTokens || 0) + (t.completionTokens || 0)}</div></div>
+        <div class="card"><h3>今日成本</h3><div class="value" style="font-size:1rem">$${(t.costUsd || 0).toFixed(4)}</div></div>
+        <div class="card"><h3>成功率</h3><div class="value">${t.successRate || 0}%</div></div>
+        <div class="card"><h3>成功／失敗／暫停</h3><div class="value" style="font-size:1rem">${t.success || 0} / ${t.failed || 0} / ${t.paused || 0}</div></div>
+      </div>
+      <div class="field"><label>主要供應商</label>
+        <select id="ai-provider">
+          ${['workers_ai','groq','nvidia','openrouter','gemini','ollama'].map((p) =>
+            `<option value="${p}" ${g.primaryProvider === p ? 'selected' : ''}>${p}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field"><label>主要模型</label><input id="ai-model" value="${esc(g.primaryModel || '')}" /></div>
+      <div class="field"><label>Fallback 模型（Workers AI）</label><input id="ai-fallback" value="${esc(g.fallbackModel || '')}" /></div>
+      <div class="field"><label>每日 Neurons 上限</label><input id="ai-neuron-limit" type="number" value="${esc(q.neuronsLimit ?? 10000)}" /></div>
+      <div class="field"><label>每日呼叫上限</label><input id="ai-call-limit" type="number" value="${esc(q.callsLimit ?? 200)}" /></div>
+      <div class="field"><label>每日成本上限 USD（0＝禁止付費）</label><input id="ai-cost-limit" type="number" step="0.01" value="${esc(q.costLimitUsd ?? 0)}" /></div>
+      <label><input type="checkbox" id="free-only" ${g.freeOnlyMode ? 'checked' : ''}/> FREE_ONLY_MODE</label>
+      <label><input type="checkbox" id="pause-quota" ${g.pauseOnQuota !== false ? 'checked' : ''}/> 額度用完暫停編輯（保留佇列）</label>
       <div class="row">
+        <button class="btn btn-primary" id="save-ai-gateway">儲存 Gateway 設定</button>
+        <button class="btn btn-secondary" id="ai-smoke">煙霧測試</button>
+        <button class="btn btn-secondary" id="ai-qwen">測試 Qwen3-30B</button>
         <button class="btn btn-primary" id="run-pipeline-test">執行測試流水線</button>
       </div>
-      <p class="muted">測試流水線會採集→去重→AI 編輯；文章標記 is_test，不會進入正式官網／Sitemap。</p>
+      <h3>供應商狀態</h3>
+      <table><thead><tr><th>供應商</th><th>啟用</th><th>條款確認</th><th>密鑰</th><th>就緒</th><th>說明</th><th>操作</th></tr></thead><tbody>
+        ${providers.map((p) => `<tr>
+          <td>${esc(p.label)}<br/><code>${esc(p.id)}</code></td>
+          <td>${p.enabled ? '是' : '否'}</td>
+          <td>${p.termsOk ? '是' : '否'}</td>
+          <td>${p.secretConfigured ? '已設定' : '未設定'}</td>
+          <td>${p.ready ? '就緒' : '未就緒'}</td>
+          <td class="muted">${esc(p.notes)}</td>
+          <td>
+            <button class="btn btn-secondary" data-prov="${esc(p.id)}" data-en="${p.enabled ? '0' : '1'}">${p.enabled ? '停用' : '啟用'}</button>
+            <button class="btn btn-secondary" data-terms="${esc(p.id)}" data-ok="${p.termsOk ? '0' : '1'}">${p.termsOk ? '撤銷條款' : '確認條款'}</button>
+          </td>
+        </tr>`).join('') || '<tr><td colspan="7" class="empty">無供應商</td></tr>'}
+      </tbody></table>
+      <p class="muted">Groq／NVIDIA／OpenRouter／Gemini／Ollama 僅預留介面；啟用前須確認帳號資格、模型授權與正式營運條款。測試產出標記 is_test，不進正式官網。</p>
     </div>`;
+
+    $('save-ai-gateway').onclick = async () => {
+      try {
+        await api('/v1/admin/ai/gateway', {
+          method: 'POST',
+          body: JSON.stringify({
+            free_only_mode: $('free-only').checked,
+            ai_pause_on_quota: $('pause-quota').checked,
+            ai_primary_provider: $('ai-provider').value,
+            ai_primary_model: $('ai-model').value,
+            ai_fallback_model: $('ai-fallback').value,
+            workers_ai_daily_neuron_limit: Number($('ai-neuron-limit').value),
+            ai_daily_limit: Number($('ai-call-limit').value),
+            ai_daily_cost_limit_usd: Number($('ai-cost-limit').value),
+          }),
+        });
+        alert('已儲存');
+        await renderAi();
+      } catch (e) { alert(e.message); }
+    };
+    $('ai-smoke').onclick = async () => {
+      try {
+        const result = await api('/v1/admin/ai/smoke', { method: 'POST', body: '{}' });
+        alert(JSON.stringify(result.result || result, null, 2));
+        await renderAi();
+      } catch (e) { alert(e.message); }
+    };
+    $('ai-qwen').onclick = async () => {
+      try {
+        const result = await api('/v1/admin/ai/test-qwen', { method: 'POST', body: '{}' });
+        alert(JSON.stringify(result.result || result, null, 2));
+        await renderAi();
+      } catch (e) { alert(e.message); }
+    };
     $('run-pipeline-test').onclick = async () => {
       try {
         const result = await api('/v1/admin/pipeline/run', { method: 'POST', body: JSON.stringify({ mode: 'test' }) });
         alert(JSON.stringify(result.result || result, null, 2));
       } catch (e) { alert(e.message); }
     };
+    viewEl.querySelectorAll('[data-prov]').forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.prov;
+        const enabled = btn.dataset.en === '1';
+        await api('/v1/admin/ai/gateway', {
+          method: 'POST',
+          body: JSON.stringify({ [`provider_${id}_enabled`]: enabled }),
+        });
+        await renderAi();
+      };
+    });
+    viewEl.querySelectorAll('[data-terms]').forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.terms;
+        const ok = btn.dataset.ok === '1';
+        if (ok && !confirm(`確認已審閱 ${id} 的帳號資格、模型授權與正式營運條款？`)) return;
+        await api('/v1/admin/ai/gateway', {
+          method: 'POST',
+          body: JSON.stringify({ [`provider_${id}_terms_ok`]: ok }),
+        });
+        await renderAi();
+      };
+    });
   }
 
   async function renderHeadline() {
