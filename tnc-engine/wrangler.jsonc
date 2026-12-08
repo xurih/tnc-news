@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tnc-engine",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true
+  }
+  // Runtime secrets (set via `wrangler secret put`, never commit values):
+  // - THREADS_ACCESS_TOKEN  Threads long-lived user access token
+  // - ENGINE_ADMIN_TOKEN    Bearer token required by /v1/threads/* routes
+  //
+  // Optional secret/var:
+  // - THREADS_USER_ID       Override Threads user id; otherwise resolved via /me
+  //
+  // Cron Triggers are supported by the Worker (`scheduled` export) but intentionally
+  // left disabled for the initial Threads publish test. Enable later, for example:
+  // "triggers": {
+  //   "crons": ["0 * * * *"]
+  // }
+}

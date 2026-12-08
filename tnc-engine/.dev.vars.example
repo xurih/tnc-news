@@ -1,0 +1,5 @@
+# Copy to .dev.vars for local `wrangler dev`. Never commit real values.
+THREADS_ACCESS_TOKEN=
+ENGINE_ADMIN_TOKEN=
+# Optional override; leave empty to resolve via Threads /me
+THREADS_USER_ID=
