@@ -254,7 +254,7 @@
     const providers = g.providers || [];
     viewEl.innerHTML = `<div class="card stack">
       <h3>AI 供應商 Gateway</h3>
-      <p class="muted">帳號隔離：預設停用 Workers AI，優先獨立免費商業條款 API。Workers AI 僅備援且 TNC 硬上限 1,500 Neurons／日。FREE_ONLY；額度用盡保留佇列、禁止自動付費。不得修改其他專案或共用帳號設定。</p>
+      <p class="muted">帳號隔離：預設停用 Workers AI，優先獨立免費商業條款 API。Workers AI 僅備援且 TNC 硬上限 1,500 Neurons／日。FREE_ONLY 於呼叫前依模型＋max_tokens 預留最壞用量並強制免費模型白名單；失敗請求仍記錄實際用量；額度用盡保留佇列、禁止事後才拒付費。不得修改其他專案或共用帳號設定。</p>
       <div class="grid">
         <div class="card"><h3>FREE_ONLY</h3><div class="value">${g.freeOnlyMode ? 'ON' : 'OFF'}</div></div>
         <div class="card"><h3>隔離／備援</h3><div class="value" style="font-size:.9rem">${(g.isolation && g.isolation.accountIsolationMode) ? 'ON' : 'OFF'} · WAI ${(g.isolation && g.isolation.workersAiBackupOnly) ? 'backup' : '—'}</div></div>

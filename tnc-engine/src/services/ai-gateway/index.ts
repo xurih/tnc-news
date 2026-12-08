@@ -2,19 +2,25 @@ import { bumpMetric } from '../../db/metrics';
 import { getSetting, setSetting } from '../../db/settings';
 import type { Env } from '../../env';
 import { newId, nowIso } from '../../http';
-import { providerDefaultModels, TNC_WORKERS_AI_NEURON_CAP } from './pricing';
+import { isWhitelistedFreeModel, listWhitelistedFreeModels } from './free-models';
+import {
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  estimateWorstCaseUsage,
+  providerDefaultModels,
+  TNC_WORKERS_AI_NEURON_CAP,
+} from './pricing';
 import { runGeminiCompletion } from './providers/gemini';
 import { runOpenAiCompatibleCompletion } from './providers/openai-compatible';
 import { runWorkersAiCompletion } from './providers/workers-ai';
 import {
-  commitReservation,
   getQuotaSnapshot,
   parseNumberSetting,
-  releaseReservation,
   reserveQuota,
+  settleReservation,
   todayUtc,
 } from './quota';
 import {
+  AiProviderCallError,
   AiProviderDisabledError,
   AiQuotaPausedError,
   type AiCompletionRequest,
@@ -76,8 +82,8 @@ export async function listProviderHealth(env: Env): Promise<ProviderHealth[]> {
     {
       id: 'nvidia',
       secretConfigured: secretPresent(env.NVIDIA_API_KEY),
-      freeCapable: true,
-      notes: '獨立 NIM 介面。啟用前須確認授權與正式營運條款。',
+      freeCapable: false,
+      notes: '獨立 NIM 介面。FREE_ONLY 白名單目前為空；啟用前須確認免費額度／授權與正式營運條款。',
     },
     {
       id: 'openrouter',
@@ -116,7 +122,11 @@ export async function listProviderHealth(env: Env): Promise<ProviderHealth[]> {
       secretConfigured: d.secretConfigured,
       freeCapable: d.freeCapable,
       ready,
-      models: providerDefaultModels(d.id),
+      models: freeOnly
+        ? listWhitelistedFreeModels(d.id).length
+          ? listWhitelistedFreeModels(d.id)
+          : providerDefaultModels(d.id).filter((m) => isWhitelistedFreeModel(d.id, m))
+        : providerDefaultModels(d.id),
       notes: d.notes,
     });
   }
@@ -326,7 +336,7 @@ function providerDefaultModel(id: AiProviderId, configured: string): string {
 /**
  * Route a completion through the gateway with atomic free-tier reservation.
  * Prefer independent free APIs; Workers AI is backup-only and hard-capped at 1500 neurons.
- * Never auto-escalates to paid spend while free_only_mode is on.
+ * FREE_ONLY: validate cost/neuron worst-case BEFORE any provider call; never reject after paid spend.
  */
 export async function gatewayComplete(
   env: Env,
@@ -345,170 +355,225 @@ export async function gatewayComplete(
       TNC_WORKERS_AI_NEURON_CAP,
     ),
   );
+  const maxTokens = Math.max(1, req.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS);
+  const promptText = req.messages.map((m) => m.content).join('\n');
 
   const health = await listProviderHealth(env);
   const readyIndependent = health.filter((p) => p.id !== 'workers_ai' && p.ready);
   const workersReady = health.find((p) => p.id === 'workers_ai')?.ready;
 
   const attempts: Array<{ provider: AiProviderId; model: string }> = [];
+  const pushAttempt = (provider: AiProviderId, model: string) => {
+    const trimmed = model.trim();
+    if (!trimmed) return;
+    if (attempts.some((a) => a.provider === provider && a.model === trimmed)) return;
+    if (freeOnly && !isWhitelistedFreeModel(provider, trimmed)) return;
+    attempts.push({ provider, model: trimmed });
+  };
+
   if (req.model && primaryProvider) {
-    attempts.push({ provider: primaryProvider, model: req.model.trim() });
+    pushAttempt(primaryProvider, req.model);
   } else {
-    // Prefer configured primary if it is an independent ready provider.
     if (primaryProvider !== 'workers_ai') {
       const primaryHealth = health.find((p) => p.id === primaryProvider);
       if (primaryHealth?.ready) {
-        attempts.push({
-          provider: primaryProvider,
-          model: providerDefaultModel(primaryProvider, primaryModel),
-        });
+        pushAttempt(primaryProvider, providerDefaultModel(primaryProvider, primaryModel));
       }
     }
     for (const p of readyIndependent) {
-      if (attempts.some((a) => a.provider === p.id)) continue;
-      attempts.push({ provider: p.id, model: providerDefaultModel(p.id, p.models[0] || '') });
+      pushAttempt(p.id, providerDefaultModel(p.id, p.models[0] || ''));
     }
     // Workers AI only when explicitly enabled: last-resort backup under TNC 1,500 Neuron cap.
     if (workersReady && freeNeuronLimit > 0) {
       const asBackup = workersBackupOnly || primaryProvider !== 'workers_ai';
       const model = fallbackModel.startsWith('@cf/') ? fallbackModel : '@cf/qwen/qwen3.8-27b';
       if (asBackup || attempts.length === 0) {
-        attempts.push({ provider: 'workers_ai', model });
+        pushAttempt('workers_ai', model);
       }
     }
   }
 
   if (!attempts.length) {
     throw new AiQuotaPausedError(
-      'No ready free AI provider. Configure an independent free API (Groq/Gemini/OpenRouter/Ollama) with terms confirmed, or enable Workers AI backup within the 1,500 Neuron TNC cap. Queue retained; no paid spend.',
-    );
-  }
-
-  const willUseWorkers = attempts.some((a) => a.provider === 'workers_ai');
-  const reserveNeurons = willUseWorkers ? 40 : 0;
-  let reservation;
-  try {
-    reservation = await reserveQuota(env, {
-      neurons: reserveNeurons,
-      calls: 1,
-      costUsd: 0,
-    });
-  } catch (error) {
-    if (error instanceof AiQuotaPausedError) {
-      await logUsage(env, {
-        provider: attempts[0].provider,
-        model: attempts[0].model,
-        status: 'paused',
-        promptTokens: 0,
-        completionTokens: 0,
-        neurons: 0,
-        costUsd: 0,
-        freeTier: true,
-        errorMessage: error.message,
-      });
-      await bumpMetric(env, 'ai_quota_paused', 1);
-    }
-    throw error;
-  }
-
-  const snap = await getQuotaSnapshot(env);
-  const neuronsUsedToday = snap.neuronsCommitted;
-  if (willUseWorkers && neuronsUsedToday >= freeNeuronLimit) {
-    await releaseReservation(env, reservation);
-    throw new AiQuotaPausedError(
-      `TNC Workers AI backup neuron cap reached (${neuronsUsedToday}/${freeNeuronLimit}). Inference stopped to protect shared account quotas.`,
+      freeOnly
+        ? 'No ready free-whitelisted AI provider/model. Configure an independent free API with terms+secrets, or enable Workers AI backup within the 1,500 Neuron TNC cap. Queue retained; no paid spend.'
+        : 'No ready AI provider. Queue retained.',
     );
   }
 
   const errors: string[] = [];
-  let committed = false;
-  try {
-    for (const attempt of attempts) {
-      try {
-        if (attempt.provider === 'workers_ai' && neuronsUsedToday >= freeNeuronLimit) {
-          throw new AiQuotaPausedError(
-            `TNC Workers AI neuron cap ${freeNeuronLimit} reached; skipping Workers AI backup.`,
-          );
-        }
+  let quotaPaused: AiQuotaPausedError | null = null;
 
-        const result = await completeWithProvider(
-          env,
-          attempt.provider,
-          attempt.model,
-          req,
-          neuronsUsedToday,
-          freeNeuronLimit,
-          allowPaid,
-        );
+  for (const attempt of attempts) {
+    // Snapshot immediately before preflight so concurrent commits are visible.
+    const snap = await getQuotaSnapshot(env);
+    const neuronsAlreadyCounted = snap.neuronsReserved + snap.neuronsCommitted;
 
-        if (freeOnly && result.usage.costUsd > 0) {
-          throw new AiQuotaPausedError(
-            'Refusing paid AI completion while FREE_ONLY_MODE is enabled.',
-          );
-        }
+    const worst = estimateWorstCaseUsage({
+      provider: attempt.provider,
+      model: attempt.model,
+      promptText,
+      maxTokens,
+      neuronsAlreadyCounted,
+      freeNeuronLimit,
+      allowPaid,
+    });
 
-        // Hard stop if this Workers AI call would exceed TNC isolation cap.
-        if (
-          attempt.provider === 'workers_ai' &&
-          neuronsUsedToday + result.usage.neurons > freeNeuronLimit
-        ) {
-          throw new AiQuotaPausedError(
-            `Workers AI call would exceed TNC cap ${freeNeuronLimit} neurons; not committing. Queue retained.`,
-          );
-        }
+    // HARD STOP before any API / Workers AI binding call.
+    if (freeOnly && worst.wouldIncurPaidSpend) {
+      quotaPaused = new AiQuotaPausedError(
+        `Preflight blocked ${attempt.provider}/${attempt.model}: worst-case ${worst.neurons.toFixed(2)} Neurons ` +
+          `(prompt≈${worst.promptTokens}, max_out=${worst.maxOutputTokens}) would exceed free TNC cap ` +
+          `${freeNeuronLimit} or incur paid spend. Queue retained; no API call made.`,
+      );
+      await logUsage(env, {
+        provider: attempt.provider,
+        model: attempt.model,
+        status: 'paused',
+        promptTokens: worst.promptTokens,
+        completionTokens: 0,
+        neurons: 0,
+        costUsd: 0,
+        freeTier: true,
+        errorMessage: quotaPaused.message,
+      });
+      await bumpMetric(env, 'ai_quota_paused', 1);
+      break;
+    }
 
-        await commitReservation(env, reservation, {
+    if (freeOnly && !isWhitelistedFreeModel(attempt.provider, attempt.model)) {
+      errors.push(`${attempt.provider}/${attempt.model}: not on FREE_ONLY whitelist`);
+      continue;
+    }
+
+    let reservation;
+    try {
+      reservation = await reserveQuota(env, {
+        neurons: worst.neurons,
+        calls: 1,
+        costUsd: freeOnly ? 0 : worst.billableUsd,
+      });
+    } catch (error) {
+      if (error instanceof AiQuotaPausedError) {
+        quotaPaused = error;
+        await logUsage(env, {
+          provider: attempt.provider,
+          model: attempt.model,
+          status: 'paused',
+          promptTokens: worst.promptTokens,
+          completionTokens: 0,
+          neurons: 0,
+          costUsd: 0,
+          freeTier: true,
+          errorMessage: error.message,
+        });
+        await bumpMetric(env, 'ai_quota_paused', 1);
+        break;
+      }
+      throw error;
+    }
+
+    try {
+      const liveSnap = await getQuotaSnapshot(env);
+      const result = await completeWithProvider(
+        env,
+        attempt.provider,
+        attempt.model,
+        { ...req, maxTokens },
+        liveSnap.neuronsCommitted,
+        freeNeuronLimit,
+        allowPaid,
+      );
+
+      // Defense-in-depth only: preflight should already prevent paid results.
+      // If a provider still reports billable cost under FREE_ONLY, commit spent usage and pause.
+      if (freeOnly && result.usage.costUsd > 0) {
+        await settleReservation(env, reservation, {
           neurons: result.usage.neurons,
           calls: 1,
-          costUsd: result.usage.costUsd,
+          costUsd: 0,
         });
-        committed = true;
         await logUsage(env, {
           provider: result.provider,
           model: result.model,
-          status: 'success',
+          status: 'failed',
           promptTokens: result.usage.promptTokens,
           completionTokens: result.usage.completionTokens,
           neurons: result.usage.neurons,
           costUsd: result.usage.costUsd,
-          freeTier: result.usage.freeTier,
+          freeTier: false,
           reservationId: reservation.id,
+          errorMessage: 'Unexpected billable usage under FREE_ONLY; committed actual spend and paused',
         });
-        return result;
-      } catch (error) {
-        if (error instanceof AiQuotaPausedError && attempt.provider !== 'workers_ai') throw error;
-        errors.push(
-          `${attempt.provider}/${attempt.model}: ${error instanceof Error ? error.message : String(error)}`,
+        await bumpMetric(env, 'ai_quota_paused', 1);
+        throw new AiQuotaPausedError(
+          'Unexpected billable AI usage under FREE_ONLY_MODE after call; usage recorded; queue paused.',
         );
       }
-    }
 
-    await logUsage(env, {
-      provider: attempts[0].provider,
-      model: attempts[0].model,
-      status: 'failed',
-      promptTokens: 0,
-      completionTokens: 0,
-      neurons: 0,
-      costUsd: 0,
-      freeTier: true,
-      reservationId: reservation.id,
-      errorMessage: errors.join(' | ').slice(0, 500),
-    });
-    // If only failures are missing providers / caps, pause the queue instead of template-noise.
-    if (errors.every((e) => /cap|paused|not ready|No ready/i.test(e))) {
-      throw new AiQuotaPausedError(errors.join(' | '));
-    }
-    throw new Error(errors.join(' | ') || 'All AI providers failed');
-  } finally {
-    if (!committed) {
-      try {
-        await releaseReservation(env, reservation);
-      } catch {
-        /* ignore */
-      }
+      await settleReservation(env, reservation, {
+        neurons: result.usage.neurons,
+        calls: 1,
+        costUsd: result.usage.costUsd,
+      });
+      await logUsage(env, {
+        provider: result.provider,
+        model: result.model,
+        status: 'success',
+        promptTokens: result.usage.promptTokens,
+        completionTokens: result.usage.completionTokens,
+        neurons: result.usage.neurons,
+        costUsd: result.usage.costUsd,
+        freeTier: result.usage.freeTier,
+        reservationId: reservation.id,
+      });
+      return result;
+    } catch (error) {
+      if (error instanceof AiQuotaPausedError) throw error;
+
+      const callUsage =
+        error instanceof AiProviderCallError && error.usage ? error.usage : undefined;
+      const hasSpend =
+        callUsage &&
+        (callUsage.neurons > 0 || callUsage.promptTokens > 0 || callUsage.completionTokens > 0);
+
+      await settleReservation(
+        env,
+        reservation,
+        hasSpend
+          ? {
+              neurons: callUsage.neurons,
+              calls: 1,
+              costUsd: freeOnly ? 0 : callUsage.costUsd,
+            }
+          : null,
+      );
+
+      await logUsage(env, {
+        provider: attempt.provider,
+        model: attempt.model,
+        status: 'failed',
+        promptTokens: callUsage?.promptTokens || 0,
+        completionTokens: callUsage?.completionTokens || 0,
+        neurons: callUsage?.neurons || 0,
+        costUsd: callUsage?.costUsd || 0,
+        freeTier: callUsage?.freeTier ?? true,
+        reservationId: reservation.id,
+        errorMessage: (error instanceof Error ? error.message : String(error)).slice(0, 500),
+      });
+
+      errors.push(
+        `${attempt.provider}/${attempt.model}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
+
+  if (quotaPaused) throw quotaPaused;
+
+  if (errors.every((e) => /cap|paused|not ready|No ready|whitelist|Preflight/i.test(e))) {
+    throw new AiQuotaPausedError(errors.join(' | ') || 'AI free quota paused');
+  }
+  throw new Error(errors.join(' | ') || 'All AI providers failed');
 }
 
 export async function updateAiGatewaySettings(

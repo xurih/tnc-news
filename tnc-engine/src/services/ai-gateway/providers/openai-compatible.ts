@@ -1,6 +1,25 @@
-import type { AiProviderId } from '../types';
 import { estimateTokensFromText } from '../pricing';
-import type { AiCompletionRequest, AiCompletionResult } from '../types';
+import type { AiProviderId } from '../types';
+import type { AiCompletionRequest, AiCompletionResult, AiCompletionUsage } from '../types';
+import { AiProviderCallError } from '../types';
+
+function usageFromPayload(
+  payload: unknown,
+  fallbackPrompt: number,
+  fallbackCompletion: number,
+): AiCompletionUsage {
+  const usage = (payload as { usage?: Record<string, number> } | null)?.usage;
+  const promptTokens = Number(usage?.prompt_tokens || 0) || fallbackPrompt;
+  const completionTokens = Number(usage?.completion_tokens || 0) || fallbackCompletion;
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens: promptTokens + completionTokens,
+    neurons: 0,
+    costUsd: 0,
+    freeTier: true,
+  };
+}
 
 /**
  * Shared OpenAI-compatible chat completions client for Groq / NVIDIA NIM / OpenRouter / Ollama.
@@ -15,6 +34,8 @@ export async function runOpenAiCompatibleCompletion(opts: {
   extraHeaders?: Record<string, string>;
 }): Promise<AiCompletionResult> {
   const url = `${opts.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const promptFallback = estimateTokensFromText(opts.req.messages.map((m) => m.content).join('\n'));
+
   const res = await fetch(url, {
     method: 'POST',
     headers: {
@@ -35,38 +56,51 @@ export async function runOpenAiCompatibleCompletion(opts: {
   try {
     payload = rawText ? JSON.parse(rawText) : null;
   } catch {
-    throw new Error(`${opts.provider} non-JSON HTTP ${res.status}: ${rawText.slice(0, 200)}`);
+    throw new AiProviderCallError(
+      `${opts.provider} non-JSON HTTP ${res.status}: ${rawText.slice(0, 200)}`,
+      {
+        provider: opts.provider,
+        model: opts.model,
+        // Non-JSON error bodies rarely include usage; do not invent completion spend.
+        usage: usageFromPayload(null, promptFallback, 0),
+      },
+    );
   }
+
   if (!res.ok) {
     const err =
       (payload as { error?: { message?: string } } | null)?.error?.message ||
       rawText.slice(0, 300) ||
       `HTTP ${res.status}`;
-    throw new Error(`${opts.provider} API error: ${err}`);
+    const usage = usageFromPayload(payload, promptFallback, 0);
+    throw new AiProviderCallError(`${opts.provider} API error: ${err}`, {
+      provider: opts.provider,
+      model: opts.model,
+      usage: usage.totalTokens > 0 ? usage : undefined,
+    });
   }
 
   const choice = (payload as { choices?: Array<{ message?: { content?: string } }> })?.choices?.[0];
   const text = choice?.message?.content?.trim() || '';
-  if (!text) throw new Error(`${opts.provider} empty completion`);
+  const usage = usageFromPayload(
+    payload,
+    promptFallback,
+    text ? estimateTokensFromText(text) : 0,
+  );
 
-  const usage = (payload as { usage?: Record<string, number> })?.usage;
-  const promptTokens =
-    Number(usage?.prompt_tokens || 0) ||
-    estimateTokensFromText(opts.req.messages.map((m) => m.content).join('\n'));
-  const completionTokens = Number(usage?.completion_tokens || 0) || estimateTokensFromText(text);
+  if (!text) {
+    throw new AiProviderCallError(`${opts.provider} empty completion`, {
+      provider: opts.provider,
+      model: opts.model,
+      usage,
+    });
+  }
 
   return {
     text,
     provider: opts.provider,
     model: opts.model,
-    usage: {
-      promptTokens,
-      completionTokens,
-      totalTokens: promptTokens + completionTokens,
-      neurons: 0,
-      costUsd: 0, // paid pricing only applied when free_only is off and provider terms allow
-      freeTier: true,
-    },
+    usage,
     raw: payload,
   };
 }

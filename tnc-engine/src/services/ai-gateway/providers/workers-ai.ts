@@ -4,7 +4,8 @@ import {
   estimateWorkersAiNeurons,
   neuronsToBillableUsd,
 } from '../pricing';
-import type { AiCompletionRequest, AiCompletionResult } from '../types';
+import type { AiCompletionRequest, AiCompletionResult, AiCompletionUsage } from '../types';
+import { AiProviderCallError } from '../types';
 
 function coerceText(result: unknown): string {
   if (typeof result === 'string') return result;
@@ -45,6 +46,31 @@ function readUsage(result: unknown): { prompt: number; completion: number } | nu
   return { prompt, completion };
 }
 
+function buildUsage(
+  model: string,
+  promptTokens: number,
+  completionTokens: number,
+  neuronsUsedToday: number,
+  freeNeuronLimit: number,
+  allowPaid: boolean,
+): AiCompletionUsage {
+  const neurons = estimateWorkersAiNeurons(model, promptTokens, completionTokens);
+  const costUsd = neuronsToBillableUsd(
+    neuronsUsedToday,
+    neurons,
+    freeNeuronLimit,
+    allowPaid,
+  );
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens: promptTokens + completionTokens,
+    neurons,
+    costUsd,
+    freeTier: costUsd <= 0,
+  };
+}
+
 export async function runWorkersAiCompletion(
   env: Env,
   req: AiCompletionRequest,
@@ -63,38 +89,58 @@ export async function runWorkersAiCompletion(
     temperature: req.temperature ?? 0.2,
   };
 
-  const result = await (env.AI as { run: (m: string, i: unknown) => Promise<unknown> }).run(
-    opts.model,
-    input,
-  );
-  const text = coerceText(result);
-  if (!text.trim()) throw new Error(`empty response from ${opts.model}`);
+  let result: unknown;
+  try {
+    result = await (env.AI as { run: (m: string, i: unknown) => Promise<unknown> }).run(
+      opts.model,
+      input,
+    );
+  } catch (error) {
+    const promptTokens = estimateTokensFromText(req.messages.map((m) => m.content).join('\n'));
+    // Binding threw after dispatch — charge worst-case prompt + 0 completion when unknown.
+    const usage = buildUsage(
+      opts.model,
+      promptTokens,
+      0,
+      opts.neuronsUsedToday,
+      opts.freeNeuronLimit,
+      opts.allowPaid,
+    );
+    throw new AiProviderCallError(
+      error instanceof Error ? error.message : String(error),
+      { provider: 'workers_ai', model: opts.model, usage },
+    );
+  }
 
-  const usage = readUsage(result);
+  const text = coerceText(result);
+  const usageRaw = readUsage(result);
   const promptTokens =
-    usage?.prompt ??
+    usageRaw?.prompt ??
     estimateTokensFromText(req.messages.map((m) => m.content).join('\n'));
-  const completionTokens = usage?.completion ?? estimateTokensFromText(text);
-  const neurons = estimateWorkersAiNeurons(opts.model, promptTokens, completionTokens);
-  const costUsd = neuronsToBillableUsd(
+  const completionTokens =
+    usageRaw?.completion ?? (text.trim() ? estimateTokensFromText(text) : 0);
+  const usage = buildUsage(
+    opts.model,
+    promptTokens,
+    completionTokens,
     opts.neuronsUsedToday,
-    neurons,
     opts.freeNeuronLimit,
     opts.allowPaid,
   );
+
+  if (!text.trim()) {
+    throw new AiProviderCallError(`empty response from ${opts.model}`, {
+      provider: 'workers_ai',
+      model: opts.model,
+      usage,
+    });
+  }
 
   return {
     text,
     provider: 'workers_ai',
     model: opts.model,
-    usage: {
-      promptTokens,
-      completionTokens,
-      totalTokens: promptTokens + completionTokens,
-      neurons,
-      costUsd,
-      freeTier: costUsd <= 0,
-    },
+    usage,
     raw: result,
   };
 }

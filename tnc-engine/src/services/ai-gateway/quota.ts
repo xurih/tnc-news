@@ -215,3 +215,48 @@ export async function releaseReservation(env: Env, reservation: Reservation): Pr
     )
     .run();
 }
+
+/**
+ * Settle a reservation after a provider call:
+ * - with usage → commit actual (even on failure) so spent free quota is not lost
+ * - without usage → release the worst-case hold
+ * Actuals are clamped to the reserved ceiling so a buggy provider cannot inflate beyond preflight.
+ */
+export async function settleReservation(
+  env: Env,
+  reservation: Reservation,
+  actual: { neurons: number; calls?: number; costUsd?: number } | null,
+): Promise<'committed' | 'released'> {
+  if (!actual) {
+    await releaseReservation(env, reservation);
+    return 'released';
+  }
+  const freeOnly = (await getSetting(env, 'free_only_mode', 'true')) !== 'false';
+  await commitReservation(env, reservation, {
+    neurons: Math.min(Math.max(0, actual.neurons), reservation.neurons),
+    calls: Math.min(Math.max(1, actual.calls ?? 1), reservation.calls),
+    costUsd: freeOnly ? 0 : Math.min(Math.max(0, actual.costUsd ?? 0), reservation.costUsd),
+  });
+  return 'committed';
+}
+
+/**
+ * Pure concurrency helper used by tests: simulates the D1 CAS reserve condition.
+ * Returns false when a concurrent reserve would break the limit.
+ */
+export function canReserveAtomically(
+  snap: { reserved: number; committed: number; limit: number },
+  amount: number,
+): boolean {
+  if (amount < 0) return false;
+  return snap.reserved + snap.committed + amount <= snap.limit + 1e-9;
+}
+
+export function applyAtomicReserve(
+  snap: { reserved: number; committed: number; limit: number },
+  amount: number,
+): boolean {
+  if (!canReserveAtomically(snap, amount)) return false;
+  snap.reserved += amount;
+  return true;
+}

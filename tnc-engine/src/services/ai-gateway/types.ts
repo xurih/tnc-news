@@ -105,3 +105,22 @@ export class AiProviderDisabledError extends Error {
     this.name = 'AiProviderDisabledError';
   }
 }
+
+/** Provider call failed after the remote may have consumed tokens/neurons. */
+export class AiProviderCallError extends Error {
+  readonly code = 'ai_provider_call_failed';
+  readonly usage?: AiCompletionUsage;
+  readonly provider: AiProviderId;
+  readonly model: string;
+
+  constructor(
+    message: string,
+    opts: { provider: AiProviderId; model: string; usage?: AiCompletionUsage },
+  ) {
+    super(message);
+    this.name = 'AiProviderCallError';
+    this.provider = opts.provider;
+    this.model = opts.model;
+    this.usage = opts.usage;
+  }
+}
