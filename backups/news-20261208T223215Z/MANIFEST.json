@@ -1,0 +1,80 @@
+{
+  "backup_dir": "backups/news-20261208T223215Z",
+  "files": [
+    {
+      "path": "config.js",
+      "bytes": 116,
+      "sha256": "028a64764d45aeb382beef981e45a29f0c21cc3fe5bf5afb5921457b73a88b93"
+    },
+    {
+      "path": "news-data.json",
+      "bytes": 17899,
+      "sha256": "1bf7f8a7d04c3b412e5073e4a94ea6d0038105ee19b15835e767f41c9d58dd57"
+    },
+    {
+      "path": "pages-news/1773032527656.html",
+      "bytes": 10788,
+      "sha256": "2f11152e71126e70b14e9f0426ef23b8977023958ded9e6eb85c0c28cedc62d5"
+    },
+    {
+      "path": "pages-news/1773072358718.html",
+      "bytes": 4819,
+      "sha256": "b95e752af827d9231134055caa4e6181b5f814a2a61170e19339ec1858ae7a1b"
+    },
+    {
+      "path": "pages-news/1773073882325.html",
+      "bytes": 11026,
+      "sha256": "71b45bc2d7dc3e6ec8a826282d768c31d77821ac5e1433ef17ead15ab9af6a80"
+    },
+    {
+      "path": "pages-news/1773074707159.html",
+      "bytes": 4818,
+      "sha256": "f077411c128111a745d7e8e34e59277fcf01782ef16ebbc64c03dd4c80dda970"
+    },
+    {
+      "path": "pages-news/1773074919231.html",
+      "bytes": 4785,
+      "sha256": "ed7f9f68f878be47e71864ad85e8206c6f3138079a44a1c3e8d5d255b3cd7853"
+    },
+    {
+      "path": "pages-news/1773075134672.html",
+      "bytes": 11035,
+      "sha256": "b6a296fb1542cfd43c3db290721e6a5ca0174e3fbb614e1ac68b2ff0a30b6602"
+    },
+    {
+      "path": "pages-news/1773294945183.html",
+      "bytes": 7955,
+      "sha256": "9a207648882826955bd0cd17f4927beb4987b91b620dcafe6cc55f94d162dd76"
+    },
+    {
+      "path": "pages-news/1773296392203.html",
+      "bytes": 8497,
+      "sha256": "3053d78de23970ed4dcc63376adde9d93760851976527edaf8636506052953b7"
+    },
+    {
+      "path": "pages-news/1773296455847.html",
+      "bytes": 8012,
+      "sha256": "06fddf2b9b6027a55a1615e821f016aae2366bb5e194cd9bfbe1803e743e2c6d"
+    },
+    {
+      "path": "pages-news/1775800028491.html",
+      "bytes": 4819,
+      "sha256": "dc96b6ba68179535ffdc8e859d6fdd7245ee0c732513831376074ff336281113"
+    },
+    {
+      "path": "pages-news/1783532021402.html",
+      "bytes": 8269,
+      "sha256": "5eb2baae78561e3e9cb309e71598e83203ca22ba0a33033d58ccb8917b3a6242"
+    },
+    {
+      "path": "pages-news/index.html",
+      "bytes": 230,
+      "sha256": "0bca318c6160092c50963f9f2b28e82b0df45a2d6919f9eedb31364103a26b49"
+    },
+    {
+      "path": "pages-news/template.html",
+      "bytes": 10788,
+      "sha256": "2f11152e71126e70b14e9f0426ef23b8977023958ded9e6eb85c0c28cedc62d5"
+    }
+  ]
+}

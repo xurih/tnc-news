@@ -1,0 +1,62 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tnc-engine",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "vars": {
+    "SITE_PUBLIC_URL": "https://taiwannc.com",
+    "BRAND_NAME": "TNC 台灣網路觀察新聞網",
+    "BRAND_HANDLE": "@twtnc",
+    "BRAND_FOUNDED": "2024"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tnc-news-db",
+      "database_id": "0e927c5d-6875-4c36-9ef3-dc14d160b599",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "tnc-news-media"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "JOB_QUEUE",
+        "queue": "tnc-engine-jobs"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "tnc-engine-jobs",
+        // Keep batch/retries low so TNC queue work does not crowd other account workloads.
+        "max_batch_size": 2,
+        "max_retries": 2,
+        "max_concurrency": 2,
+        "dead_letter_queue": "tnc-engine-jobs-dlq"
+      }
+    ]
+  },
+  // Soft cadence; additional isolation gate inside scheduled() enforces >= 15 min between pipeline ticks.
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  }
+}

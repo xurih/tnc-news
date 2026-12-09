@@ -7,3 +7,6 @@ node_modules/
 .gitignore
 .assetsignore
 wrangler.jsonc
+tnc-engine/
+workers/
+backups/
