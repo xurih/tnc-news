@@ -78,7 +78,7 @@ export async function listProviderHealth(env: Env): Promise<ProviderHealth[]> {
       secretConfigured: Boolean(env.AI),
       freeCapable: true,
       notes:
-        '預設停用。僅可作備援；TNC 硬上限 1,500 Neurons／日，達上限立即停止，避免影響同帳號其他平台。',
+        '完全停用（保護 Thuini 等共用帳號平台）。禁止消耗 Workers AI Neurons；請使用獨立免費 API。',
     },
     {
       id: 'groq',
@@ -113,10 +113,12 @@ export async function listProviderHealth(env: Env): Promise<ProviderHealth[]> {
     },
   ];
 
+  const usageMap = await providerUsageTodayMap(env);
   const out: ProviderHealth[] = [];
   for (const d of defs) {
     const flags = await providerFlags(env, d.id);
     // FREE_ONLY requires free-account confirmation + paid routes forbidden.
+    // Workers AI stays non-ready unless explicitly enabled (isolation: keep off).
     const ready =
       flags.enabled &&
       flags.termsOk &&
@@ -124,6 +126,42 @@ export async function listProviderHealth(env: Env): Promise<ProviderHealth[]> {
       (d.freeCapable || !freeOnly) &&
       (!freeOnly || flags.freeAccountOk) &&
       (!freeOnly || flags.forbidPaidRoutes);
+    const callLimit = parseNumberSetting(
+      await getSetting(
+        env,
+        `provider_${d.id}_daily_call_limit`,
+        d.id === 'workers_ai' ? '0' : '100',
+      ),
+      d.id === 'workers_ai' ? 0 : 100,
+    );
+    const u = usageMap.get(d.id) || {
+      success: 0,
+      failed: 0,
+      paused: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+    };
+    const callsUsed = u.success + u.failed;
+    const callsRemaining = Math.max(callLimit - callsUsed, 0);
+    const attempts = u.success + u.failed;
+    const usageToday = {
+      success: u.success,
+      failed: u.failed,
+      paused: u.paused,
+      promptTokens: u.promptTokens,
+      completionTokens: u.completionTokens,
+      callsUsed,
+      callLimit,
+      callsRemaining,
+      successRate: attempts ? Number(((u.success / attempts) * 100).toFixed(1)) : 0,
+      healthScore: computeHealthScore({
+        success: u.success,
+        failed: u.failed,
+        callsRemaining,
+        callLimit,
+        ready: ready && callsRemaining > 0,
+      }),
+    };
     out.push({
       id: d.id,
       label: PROVIDER_LABELS[d.id],
@@ -133,13 +171,14 @@ export async function listProviderHealth(env: Env): Promise<ProviderHealth[]> {
       forbidPaidRoutes: flags.forbidPaidRoutes,
       secretConfigured: d.secretConfigured,
       freeCapable: d.freeCapable,
-      ready,
+      ready: ready && (d.id === 'workers_ai' ? callLimit > 0 : true) && callsRemaining > 0,
       models: freeOnly
         ? listWhitelistedFreeModels(d.id).length
           ? listWhitelistedFreeModels(d.id)
           : providerDefaultModels(d.id).filter((m) => isWhitelistedFreeModel(d.id, m))
         : providerDefaultModels(d.id),
       notes: d.notes,
+      usageToday,
     });
   }
   return out;
@@ -223,6 +262,105 @@ async function todayUsageStats(env: Env) {
     costUsd: Number((row?.cost_usd || 0).toFixed(6)),
     successRate: attempts ? Number(((success / attempts) * 100).toFixed(1)) : 0,
   };
+}
+
+async function providerUsageTodayMap(env: Env): Promise<Map<string, {
+  success: number;
+  failed: number;
+  paused: number;
+  promptTokens: number;
+  completionTokens: number;
+}>> {
+  const day = todayUtc();
+  const rows = await env.DB.prepare(
+    `SELECT provider,
+       SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success,
+       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+       SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) AS paused,
+       SUM(prompt_tokens) AS prompt_tokens,
+       SUM(completion_tokens) AS completion_tokens
+     FROM ai_usage WHERE day = ?
+     GROUP BY provider`,
+  )
+    .bind(day)
+    .all<{
+      provider: string;
+      success: number | null;
+      failed: number | null;
+      paused: number | null;
+      prompt_tokens: number | null;
+      completion_tokens: number | null;
+    }>();
+  const map = new Map<string, {
+    success: number;
+    failed: number;
+    paused: number;
+    promptTokens: number;
+    completionTokens: number;
+  }>();
+  for (const r of rows.results ?? []) {
+    map.set(r.provider, {
+      success: r.success || 0,
+      failed: r.failed || 0,
+      paused: r.paused || 0,
+      promptTokens: r.prompt_tokens || 0,
+      completionTokens: r.completion_tokens || 0,
+    });
+  }
+  return map;
+}
+
+/** Model quality preference for Traditional Chinese news editing (higher = better). */
+function modelQualityScore(provider: AiProviderId, model: string): number {
+  const m = model.toLowerCase();
+  if (provider === 'groq') {
+    if (m.includes('70b')) return 90;
+    if (m.includes('32b') || m.includes('qwen')) return 82;
+    if (m.includes('8b')) return 72;
+    return 65;
+  }
+  if (provider === 'gemini') {
+    if (m.includes('flash-lite')) return 70;
+    if (m.includes('flash')) return 86;
+    return 75;
+  }
+  if (provider === 'openrouter') {
+    if (m.includes('70b')) return 88;
+    if (m.includes('30b') || m.includes('32b')) return 80;
+    return 68;
+  }
+  if (provider === 'ollama') return 60;
+  return 40;
+}
+
+/** Lower is faster (ms estimate) for FREE_ONLY routing preference. */
+function providerLatencyPrefMs(provider: AiProviderId): number {
+  switch (provider) {
+    case 'groq':
+      return 350;
+    case 'gemini':
+      return 700;
+    case 'openrouter':
+      return 1100;
+    case 'ollama':
+      return 1500;
+    default:
+      return 2000;
+  }
+}
+
+function computeHealthScore(opts: {
+  success: number;
+  failed: number;
+  callsRemaining: number;
+  callLimit: number;
+  ready: boolean;
+}): number {
+  if (!opts.ready || opts.callLimit <= 0) return 0;
+  const attempts = opts.success + opts.failed;
+  const successRate = attempts ? opts.success / attempts : 0.85;
+  const remainingRatio = opts.callsRemaining / Math.max(opts.callLimit, 1);
+  return Math.round(Math.min(100, Math.max(0, successRate * 55 + remainingRatio * 45)));
 }
 
 export async function getAiGatewayStatus(env: Env): Promise<AiGatewayStatus> {
@@ -401,45 +539,70 @@ export async function gatewayComplete(
   const promptText = req.messages.map((m) => m.content).join('\n');
 
   const health = await listProviderHealth(env);
+  // Workers AI is fully disabled for shared-account isolation unless explicitly enabled.
+  const workersAllowed =
+    !workersBackupOnly &&
+    freeNeuronLimit > 0 &&
+    (health.find((p) => p.id === 'workers_ai')?.enabled ?? false);
   const readyIndependent = health.filter((p) => p.id !== 'workers_ai' && p.ready);
-  const workersReady = health.find((p) => p.id === 'workers_ai')?.ready;
 
-  const attempts: Array<{ provider: AiProviderId; model: string }> = [];
-  const pushAttempt = (provider: AiProviderId, model: string) => {
+  const attempts: Array<{ provider: AiProviderId; model: string; score: number }> = [];
+  const pushAttempt = (provider: AiProviderId, model: string, baseBoost = 0) => {
     const trimmed = model.trim();
     if (!trimmed) return;
     if (attempts.some((a) => a.provider === provider && a.model === trimmed)) return;
     if (freeOnly && !isWhitelistedFreeModel(provider, trimmed)) return;
     if (freeOnly && isPaidModelRoute(provider, trimmed)) return;
-    attempts.push({ provider, model: trimmed });
+    if (provider === 'workers_ai' && !workersAllowed) return;
+    const pHealth = health.find((h) => h.id === provider);
+    if (!pHealth?.ready) return;
+    const remaining = pHealth.usageToday?.callsRemaining ?? 0;
+    if (remaining <= 0) return;
+    const quality = modelQualityScore(provider, trimmed);
+    const latency = providerLatencyPrefMs(provider);
+    const healthScore = pHealth.usageToday?.healthScore ?? 50;
+    // Smart FREE_ONLY score: remaining quota + quality + health − latency penalty.
+    const score =
+      baseBoost +
+      remaining * 1.2 +
+      quality * 0.9 +
+      healthScore * 0.8 -
+      latency / 40;
+    attempts.push({ provider, model: trimmed, score });
   };
 
+  const routingMode = await getSetting(env, 'ai_routing_mode', 'smart_free');
+
   if (req.model && primaryProvider) {
-    pushAttempt(primaryProvider, req.model);
+    pushAttempt(primaryProvider, req.model, 40);
   } else {
     if (primaryProvider !== 'workers_ai') {
-      const primaryHealth = health.find((p) => p.id === primaryProvider);
-      if (primaryHealth?.ready) {
-        pushAttempt(primaryProvider, providerDefaultModel(primaryProvider, primaryModel));
-      }
+      pushAttempt(
+        primaryProvider,
+        providerDefaultModel(primaryProvider, primaryModel),
+        routingMode === 'smart_free' ? 15 : 50,
+      );
     }
     for (const p of readyIndependent) {
-      pushAttempt(p.id, providerDefaultModel(p.id, p.models[0] || ''));
+      const model =
+        p.id === primaryProvider
+          ? providerDefaultModel(p.id, primaryModel)
+          : providerDefaultModel(p.id, p.models[0] || '');
+      pushAttempt(p.id, model);
     }
-    // Workers AI only when explicitly enabled: last-resort backup under TNC 1,500 Neuron cap.
-    if (workersReady && freeNeuronLimit > 0) {
-      const asBackup = workersBackupOnly || primaryProvider !== 'workers_ai';
+    // Workers AI never auto-selected while backup_only/isolation keeps it off.
+    if (workersAllowed) {
       const model = fallbackModel.startsWith('@cf/') ? fallbackModel : '@cf/qwen/qwen3.8-27b';
-      if (asBackup || attempts.length === 0) {
-        pushAttempt('workers_ai', model);
-      }
+      pushAttempt('workers_ai', model, -100);
     }
   }
+
+  attempts.sort((a, b) => b.score - a.score);
 
   if (!attempts.length) {
     throw new AiQuotaPausedError(
       freeOnly
-        ? 'No ready free-whitelisted AI provider/model. Configure an independent free API with terms+secrets, or enable Workers AI backup within the 1,500 Neuron TNC cap. Queue retained; no paid spend.'
+        ? 'No ready free AI provider with remaining quota. Confirm free-account + secrets for Groq/Gemini/OpenRouter. Workers AI stays disabled. Queue retained; no paid spend.'
         : 'No ready AI provider. Queue retained.',
     );
   }
@@ -674,6 +837,7 @@ export async function updateAiGatewaySettings(
     'ai_primary_model',
     'ai_fallback_model',
     'ollama_base_url',
+    'ai_routing_mode',
   ];
   const numberKeys = [
     'workers_ai_daily_neuron_limit',
@@ -686,6 +850,12 @@ export async function updateAiGatewaySettings(
     'd1_statements_soft_limit_per_run',
     'queue_jobs_per_tick',
     'cron_min_interval_sec',
+    'provider_groq_daily_call_limit',
+    'provider_gemini_daily_call_limit',
+    'provider_openrouter_daily_call_limit',
+    'provider_ollama_daily_call_limit',
+    'provider_nvidia_daily_call_limit',
+    'provider_workers_ai_daily_call_limit',
   ];
 
   for (const [key, value] of Object.entries(patch)) {

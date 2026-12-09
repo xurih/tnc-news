@@ -33,7 +33,7 @@ import {
   withCors,
   xml,
 } from './http';
-import { smokeTestAi, testQwenNewsEdit } from './services/ai-edit';
+import { smokeTestAi, testQwenNewsEdit, verifyProviders } from './services/ai-edit';
 import { getAiGatewayStatus, updateAiGatewaySettings } from './services/ai-gateway';
 import { parseNumberSetting } from './services/ai-gateway/quota';
 import { cleanupTestLane } from './services/cleanup-test';
@@ -235,6 +235,10 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
 
   if (request.method === 'POST' && path === '/v1/admin/ai/smoke') {
     return json({ ok: true, result: await smokeTestAi(env) });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/ai/verify-providers') {
+    return json({ ok: true, result: await verifyProviders(env) });
   }
 
   if (request.method === 'POST' && path === '/v1/admin/ai/test-qwen') {

@@ -38,6 +38,20 @@ export interface AiCompletionResult {
   raw?: unknown;
 }
 
+export interface ProviderUsageToday {
+  success: number;
+  failed: number;
+  paused: number;
+  promptTokens: number;
+  completionTokens: number;
+  callsUsed: number;
+  callLimit: number;
+  callsRemaining: number;
+  successRate: number;
+  /** Soft health 0–100 from recent success + remaining free capacity. */
+  healthScore: number;
+}
+
 export interface ProviderHealth {
   id: AiProviderId;
   label: string;
@@ -53,6 +67,7 @@ export interface ProviderHealth {
   ready: boolean;
   models: string[];
   notes: string;
+  usageToday?: ProviderUsageToday;
 }
 
 export interface AiGatewayStatus {

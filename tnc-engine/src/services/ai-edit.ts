@@ -202,6 +202,70 @@ export async function smokeTestAi(env: Env): Promise<Record<string, unknown>> {
   }
 }
 
+/** Probe each ready independent free provider (never Workers AI). */
+export async function verifyProviders(env: Env): Promise<Record<string, unknown>> {
+  const { getAiGatewayStatus, updateAiGatewaySettings } = await import('./ai-gateway');
+  // Force a tiny completion preference per provider via temporary primary switch.
+  const gateway = await getAiGatewayStatus(env);
+  const targets = (gateway.providers || []).filter(
+    (p) => p.id !== 'workers_ai' && p.secretConfigured,
+  );
+  const results: Array<Record<string, unknown>> = [];
+
+  for (const p of targets) {
+    const model = p.models[0] || '';
+    const prevPrimary = gateway.primaryProvider;
+    const prevModel = gateway.primaryModel;
+    try {
+      if (!p.enabled || !p.termsOk || !p.freeAccountOk || !p.forbidPaidRoutes) {
+        results.push({
+          provider: p.id,
+          ok: false,
+          skipped: true,
+          reason: 'missing enabled/terms/free_account/forbid_paid_routes',
+          usageToday: p.usageToday,
+        });
+        continue;
+      }
+      await updateAiGatewaySettings(env, {
+        ai_primary_provider: p.id,
+        ai_primary_model: model,
+      });
+      const started = Date.now();
+      const smoke = await smokeTestAi(env);
+      results.push({
+        provider: p.id,
+        model,
+        latencyMs: Date.now() - started,
+        usageToday: p.usageToday,
+        ...smoke,
+      });
+    } catch (error) {
+      results.push({
+        provider: p.id,
+        model,
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      await updateAiGatewaySettings(env, {
+        ai_primary_provider: prevPrimary,
+        ai_primary_model: prevModel,
+      });
+    }
+  }
+
+  const okCount = results.filter((r) => r.ok).length;
+  return {
+    ok: okCount > 0,
+    workersAiForcedOff: true,
+    freeOnly: gateway.freeOnlyMode,
+    verified: okCount,
+    total: targets.length,
+    results,
+  };
+}
+
 /** Dedicated Qwen Traditional Chinese news edit quality probe. */
 export async function testQwenNewsEdit(env: Env): Promise<Record<string, unknown>> {
   const draft: SourceDraft = {

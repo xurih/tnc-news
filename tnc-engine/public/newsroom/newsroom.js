@@ -254,7 +254,7 @@
     const providers = g.providers || [];
     viewEl.innerHTML = `<div class="card stack">
       <h3>AI 供應商 Gateway</h3>
-      <p class="muted">帳號隔離：預設停用 Workers AI，優先獨立免費商業條款 API。Workers AI 僅備援且 TNC 硬上限 1,500 Neurons／日。FREE_ONLY 於呼叫前依模型＋max_tokens 預留最壞用量並強制免費模型白名單；失敗請求仍記錄實際用量；額度用盡保留佇列、禁止事後才拒付費。不得修改其他專案或共用帳號設定。</p>
+      <p class="muted">多供應商 FREE_ONLY：依剩餘免費額度、模型品質、健康狀態與速度自動分配；額度用盡自動切換；全部耗盡則暫停編輯不得強制發文。Workers AI 完全停用（保護 Thuini 等平台）。不得修改其他專案或品牌設計。</p>
       <div class="grid">
         <div class="card"><h3>FREE_ONLY</h3><div class="value">${g.freeOnlyMode ? 'ON' : 'OFF'}</div></div>
         <div class="card"><h3>隔離／備援</h3><div class="value" style="font-size:.9rem">${(g.isolation && g.isolation.accountIsolationMode) ? 'ON' : 'OFF'} · WAI ${(g.isolation && g.isolation.workersAiBackupOnly) ? 'backup' : '—'}</div></div>
@@ -280,27 +280,30 @@
       <div class="row">
         <button class="btn btn-primary" id="save-ai-gateway">儲存 Gateway 設定</button>
         <button class="btn btn-secondary" id="ai-smoke">煙霧測試</button>
-        <button class="btn btn-secondary" id="ai-qwen">測試 Qwen3-30B</button>
+        <button class="btn btn-secondary" id="ai-verify">驗證全部供應商</button>
         <button class="btn btn-primary" id="run-pipeline-test">執行測試流水線</button>
       </div>
-      <h3>供應商狀態</h3>
-      <table><thead><tr><th>供應商</th><th>啟用</th><th>條款</th><th>免費帳號</th><th>禁付費路由</th><th>密鑰</th><th>就緒</th><th>操作</th></tr></thead><tbody>
-        ${providers.map((p) => `<tr>
+      <h3>供應商狀態／真實用量</h3>
+      <table><thead><tr><th>供應商</th><th>就緒</th><th>健康</th><th>今日用量</th><th>剩餘額度</th><th>Token</th><th>密鑰／條款</th><th>操作</th></tr></thead><tbody>
+        ${providers.map((p) => {
+          const u = p.usageToday || {};
+          return `<tr>
           <td>${esc(p.label)}<br/><code>${esc(p.id)}</code><div class="muted">${esc(p.notes)}</div></td>
-          <td>${p.enabled ? '是' : '否'}</td>
-          <td>${p.termsOk ? '是' : '否'}</td>
-          <td>${p.freeAccountOk ? '是' : '否'}</td>
-          <td>${p.forbidPaidRoutes !== false ? '是' : '否'}</td>
-          <td>${p.secretConfigured ? '已設定' : '未設定'}</td>
           <td>${p.ready ? '就緒' : '未就緒'}</td>
+          <td>${Number(u.healthScore || 0)}</td>
+          <td>${Number(u.success || 0)} ok / ${Number(u.failed || 0)} fail<br/><span class="muted">${Number(u.successRate || 0)}%</span></td>
+          <td>${Number(u.callsRemaining || 0)} / ${Number(u.callLimit || 0)}</td>
+          <td>${Number(u.promptTokens || 0) + Number(u.completionTokens || 0)}</td>
+          <td>${p.secretConfigured ? '密鑰✓' : '密鑰✗'} · ${p.termsOk ? '條款✓' : '條款✗'} · ${p.freeAccountOk ? '免費✓' : '免費✗'}</td>
           <td>
             <button class="btn btn-secondary" data-prov="${esc(p.id)}" data-en="${p.enabled ? '0' : '1'}">${p.enabled ? '停用' : '啟用'}</button>
             <button class="btn btn-secondary" data-terms="${esc(p.id)}" data-ok="${p.termsOk ? '0' : '1'}">${p.termsOk ? '撤銷條款' : '確認條款'}</button>
             <button class="btn btn-secondary" data-free="${esc(p.id)}" data-ok="${p.freeAccountOk ? '0' : '1'}">${p.freeAccountOk ? '撤銷免費帳號' : '確認免費帳號'}</button>
           </td>
-        </tr>`).join('') || '<tr><td colspan="8" class="empty">無供應商</td></tr>'}
+        </tr>`;
+        }).join('') || '<tr><td colspan="8" class="empty">無供應商</td></tr>'}
       </tbody></table>
-      <p class="muted">外部供應商須確認免費帳號＋禁止付費路由；Workers AI 維持停用以免影響同帳號其他平台。設定 Wrangler Secrets（GROQ_API_KEY／GEMINI_API_KEY／OPENROUTER_API_KEY）後再做正式串接驗收。測試產出標記 is_test，不進正式官網。</p>
+      <p class="muted">Workers AI 完全停用。Cloud Agent／Worker 需注入 GROQ_API_KEY、GEMINI_API_KEY、OPENROUTER_API_KEY 後才能正式驗證。測試產出標記 is_test；驗收後清除。</p>
     </div>`;
 
     $('save-ai-gateway').onclick = async () => {
@@ -329,9 +332,9 @@
         await renderAi();
       } catch (e) { alert(e.message); }
     };
-    $('ai-qwen').onclick = async () => {
+    $('ai-verify').onclick = async () => {
       try {
-        const result = await api('/v1/admin/ai/test-qwen', { method: 'POST', body: '{}' });
+        const result = await api('/v1/admin/ai/verify-providers', { method: 'POST', body: '{}' });
         alert(JSON.stringify(result.result || result, null, 2));
         await renderAi();
       } catch (e) { alert(e.message); }
