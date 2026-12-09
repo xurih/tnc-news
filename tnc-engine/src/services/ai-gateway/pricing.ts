@@ -143,16 +143,17 @@ export function providerDefaultModels(id: AiProviderId): string[] {
         '@cf/meta/llama-3.2-1b-instruct',
       ];
     case 'groq':
-      return ['llama-3.1-8b-instant', 'llama-3.3-70b-versatile', 'qwen/qwen3-32b'];
+      return ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'llama-3.1-8b-instant'];
     case 'nvidia':
       return ['meta/llama-3.1-8b-instruct', 'qwen/qwen2.5-7b-instruct'];
     case 'openrouter':
       return [
-        'meta-llama/llama-3.2-3b-instruct:free',
-        'qwen/qwen3-30b-a3b:free',
+        'recursive/flint-v1.1:free',
+        'nvidia/nemotron-3-ultra-550b-a55b:free',
+        'openrouter/free',
       ];
     case 'gemini':
-      return ['gemini-2.0-flash', 'gemini-2.0-flash-lite'];
+      return ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.8-flash'];
     case 'ollama':
       return ['qwen2.5:7b', 'llama3.2:3b'];
     default:

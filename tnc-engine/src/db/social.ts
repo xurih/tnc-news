@@ -113,8 +113,11 @@ export async function markSocialFailed(env: Env, id: string, message: string): P
 export async function listRetryableSocial(env: Env): Promise<SocialPostRecord[]> {
   const res = await env.DB.prepare(
     `SELECT * FROM social_posts
-     WHERE status = 'failed' AND (next_retry_at IS NULL OR next_retry_at <= ?)
+     WHERE platform = 'threads'
+       AND status IN ('failed', 'pending')
+       AND (next_retry_at IS NULL OR next_retry_at <= ?)
        AND attempt_count < 5
+       AND external_id IS NULL
      ORDER BY updated_at ASC LIMIT 20`,
   )
     .bind(nowIso())

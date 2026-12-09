@@ -28,6 +28,7 @@ import {
   errorResponse,
   html,
   json,
+  nowIso,
   optionsCors,
   readJsonBody,
   withCors,
@@ -451,6 +452,31 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
     return json({ ok: true, posts: await listSocialPosts(env, 100) });
   }
 
+  if (request.method === 'POST' && path === '/v1/admin/social/retry') {
+    const pending = await env.DB.prepare(
+      `SELECT id, article_id FROM social_posts
+       WHERE platform = 'threads'
+         AND status IN ('pending', 'failed')
+         AND (next_retry_at IS NULL OR next_retry_at <= ?)
+         AND attempt_count < 5
+       ORDER BY created_at ASC LIMIT 20`,
+    )
+      .bind(nowIso())
+      .all<{ id: string; article_id: string }>();
+    const rows = pending.results ?? [];
+    let queued = 0;
+    for (const row of rows) {
+      await env.JOB_QUEUE.send({
+        type: 'threads_publish',
+        articleId: row.article_id,
+        socialPostId: row.id,
+      } satisfies QueueJob);
+      queued += 1;
+    }
+    await writeJobRun(env, 'threads_retry_enqueue', 'queued', { queued });
+    return json({ ok: true, queued, socialPostIds: rows.map((r) => r.id) });
+  }
+
   if (request.method === 'GET' && path === '/v1/admin/sources') {
     const res = await env.DB.prepare('SELECT * FROM sources ORDER BY enabled DESC, name ASC').all();
     return json({ ok: true, sources: res.results ?? [] });
@@ -660,7 +686,8 @@ export default {
           await runThreadsPublishJob(env, job.articleId, job.socialPostId);
         } else if (job.type === 'retry_social') {
           const pending = await listRetryableSocial(env);
-          for (const item of pending.slice(0, budget.queueJobsPerTick)) {
+          // Process one Threads post per retry tick so min-interval soft-defer can work.
+          for (const item of pending.slice(0, 1)) {
             await runThreadsPublishJob(env, item.article_id, item.id);
           }
         } else if (job.type === 'collect_sources' || job.type === 'run_pipeline') {
@@ -718,10 +745,13 @@ export default {
       (async () => {
         await markCronPipelineStarted(env);
         await env.JOB_QUEUE.send({ type: 'run_pipeline', mode } satisfies QueueJob);
+        // Drain deferred Threads posts between pipeline ticks (respects min interval).
+        await env.JOB_QUEUE.send({ type: 'retry_social' } satisfies QueueJob);
         await writeJobRun(env, 'scheduled_tick', 'queued_pipeline', {
           cron: controller.cron,
           mode,
           isolationMinIntervalSec: isolation.minIntervalSec,
+          socialRetryQueued: true,
         });
       })(),
     );

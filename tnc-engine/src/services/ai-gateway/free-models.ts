@@ -14,6 +14,8 @@ const FREE_MODEL_ALLOWLIST: Record<AiProviderId, ReadonlySet<string>> = {
     '@cf/meta/llama-3.1-8b-instruct-fp8-fast',
   ]),
   groq: new Set([
+    'openai/gpt-oss-120b',
+    'openai/gpt-oss-20b',
     'llama-3.1-8b-instant',
     'llama-3.3-70b-versatile',
     'llama-3.1-70b-versatile',
@@ -21,14 +23,25 @@ const FREE_MODEL_ALLOWLIST: Record<AiProviderId, ReadonlySet<string>> = {
     'gemma2-9b-it',
   ]),
   gemini: new Set([
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3.8-flash',
+    'gemini-flash-lite-latest',
+    'gemini-flash-latest',
     'gemini-2.0-flash',
     'gemini-2.0-flash-lite',
     'gemini-2.0-flash-001',
     'gemini-1.5-flash',
     'gemini-1.5-flash-8b',
   ]),
-  // OpenRouter free catalog requires the :free suffix.
+  // OpenRouter free catalog requires the :free suffix (or openrouter/free router).
   openrouter: new Set([
+    'openrouter/free',
+    'recursive/flint-v1.1:free',
+    'nvidia/nemotron-3-ultra-550b-a55b:free',
+    'google/gemma-4-31b-it:free',
+    'google/gemma-4-26b-a4b-it:free',
+    'liquid/lfm-3-1.7b:free',
     'meta-llama/llama-3.2-3b-instruct:free',
     'meta-llama/llama-3.3-70b-instruct:free',
     'qwen/qwen3-30b-a3b:free',

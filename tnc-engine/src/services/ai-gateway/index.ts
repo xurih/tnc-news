@@ -314,17 +314,24 @@ async function providerUsageTodayMap(env: Env): Promise<Map<string, {
 function modelQualityScore(provider: AiProviderId, model: string): number {
   const m = model.toLowerCase();
   if (provider === 'groq') {
+    if (m.includes('gpt-oss-120b')) return 92;
+    if (m.includes('gpt-oss-20b')) return 78;
     if (m.includes('70b')) return 90;
     if (m.includes('32b') || m.includes('qwen')) return 82;
     if (m.includes('8b')) return 72;
     return 65;
   }
   if (provider === 'gemini') {
+    if (m.includes('3.5-flash-lite') || m.includes('flash-lite-latest')) return 88;
+    if (m.includes('3.8-flash') || m.includes('flash-latest')) return 84;
     if (m.includes('flash-lite')) return 70;
-    if (m.includes('flash')) return 86;
+    if (m.includes('flash')) return 80;
     return 75;
   }
   if (provider === 'openrouter') {
+    if (m.includes('nemotron-3-ultra')) return 90;
+    if (m.includes('flint')) return 82;
+    if (m.includes('gemma-4')) return 85;
     if (m.includes('70b')) return 88;
     if (m.includes('30b') || m.includes('32b')) return 80;
     return 68;
@@ -371,7 +378,7 @@ export async function getAiGatewayStatus(env: Env): Promise<AiGatewayStatus> {
   return {
     freeOnlyMode: await isFreeOnlyMode(env),
     primaryProvider: (await getSetting(env, 'ai_primary_provider', 'groq')) as AiProviderId,
-    primaryModel: await getSetting(env, 'ai_primary_model', 'llama-3.1-8b-instant'),
+    primaryModel: await getSetting(env, 'ai_primary_model', 'openai/gpt-oss-120b'),
     fallbackModel: await getSetting(env, 'ai_fallback_model', '@cf/qwen/qwen3.8-27b'),
     pauseOnQuota: (await getSetting(env, 'ai_pause_on_quota', 'true')) !== 'false',
     quota: {
@@ -525,7 +532,7 @@ export async function gatewayComplete(
   const freeOnly = await isFreeOnlyMode(env);
   const allowPaid = !freeOnly;
   const primaryProvider = (await getSetting(env, 'ai_primary_provider', 'groq')) as AiProviderId;
-  const primaryModel = await getSetting(env, 'ai_primary_model', 'llama-3.1-8b-instant');
+  const primaryModel = await getSetting(env, 'ai_primary_model', 'openai/gpt-oss-120b');
   const fallbackModel = await getSetting(env, 'ai_fallback_model', '@cf/qwen/qwen3.8-27b');
   const workersBackupOnly = (await getSetting(env, 'workers_ai_backup_only', 'true')) !== 'false';
   const freeNeuronLimit = Math.min(

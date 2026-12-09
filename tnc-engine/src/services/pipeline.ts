@@ -206,6 +206,27 @@ export async function runPipeline(
           }
           throw error;
         }
+        // Quality gate: refuse nav scrapes / entity garbage / too-short titles before publish.
+        const titleOk =
+          edited.title.trim().length >= 10 &&
+          !/&#\d+;|&#x[0-9a-f]+;/i.test(edited.title) &&
+          !/^(本院|公告|新聞|更多|回首頁)/.test(edited.title.trim()) &&
+          edited.content.trim().length >= 60;
+        if (!titleOk) {
+          stats.failed += 1;
+          await bumpMetric(env, `${metricPrefix}failed`, 1);
+          await env.DB.prepare(
+            `UPDATE source_items SET status = 'rejected_quality', updated_at = ? WHERE id = ?`,
+          )
+            .bind(nowIso(), item.id)
+            .run();
+          await writeJobRun(env, 'quality_gate', 'rejected', {
+            itemId: item.id,
+            title: edited.title.slice(0, 80),
+          });
+          continue;
+        }
+
         stats.edited += 1;
         if (edited.editorMode === 'ai') stats.aiEdited += 1;
         else stats.templateEdited += 1;

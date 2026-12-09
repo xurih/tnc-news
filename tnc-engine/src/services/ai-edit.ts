@@ -204,18 +204,27 @@ export async function smokeTestAi(env: Env): Promise<Record<string, unknown>> {
 
 /** Probe each ready independent free provider (never Workers AI). */
 export async function verifyProviders(env: Env): Promise<Record<string, unknown>> {
-  const { getAiGatewayStatus, updateAiGatewaySettings } = await import('./ai-gateway');
-  // Force a tiny completion preference per provider via temporary primary switch.
+  const { getAiGatewayStatus, updateAiGatewaySettings, gatewayComplete } = await import(
+    './ai-gateway'
+  );
   const gateway = await getAiGatewayStatus(env);
   const targets = (gateway.providers || []).filter(
     (p) => p.id !== 'workers_ai' && p.secretConfigured,
   );
   const results: Array<Record<string, unknown>> = [];
+  const prevPrimary = gateway.primaryProvider;
+  const prevModel = gateway.primaryModel;
 
   for (const p of targets) {
-    const model = p.models[0] || '';
-    const prevPrimary = gateway.primaryProvider;
-    const prevModel = gateway.primaryModel;
+    // Prefer first free-capable model advertised for this provider.
+    const model =
+      p.id === 'gemini'
+        ? 'gemini-3.5-flash-lite'
+        : p.id === 'openrouter'
+          ? 'recursive/flint-v1.1:free'
+          : p.id === 'groq'
+            ? 'openai/gpt-oss-120b'
+            : p.models[0] || '';
     try {
       if (!p.enabled || !p.termsOk || !p.freeAccountOk || !p.forbidPaidRoutes) {
         results.push({
@@ -227,18 +236,33 @@ export async function verifyProviders(env: Env): Promise<Record<string, unknown>
         });
         continue;
       }
+      // Pin primary so gatewayComplete({ model }) only attempts this provider.
       await updateAiGatewaySettings(env, {
         ai_primary_provider: p.id,
         ai_primary_model: model,
       });
       const started = Date.now();
-      const smoke = await smokeTestAi(env);
-      results.push({
-        provider: p.id,
+      const result = await gatewayComplete(env, {
+        messages: [
+          { role: 'system', content: 'Output JSON only.' },
+          {
+            role: 'user',
+            content:
+              '只輸出 JSON：{"title":"測試標題","excerpt":"摘要","content":"內文一段","category":"社會","tags":["測試"],"riskLevel":"normal","needsReview":false,"sourceAttribution":"TNC"}',
+          },
+        ],
+        maxTokens: 400,
         model,
+      });
+      const parsed = extractJson(result.text);
+      results.push({
+        provider: result.provider,
+        model: result.model,
+        ok: Boolean(parsed?.title) && result.provider === p.id,
         latencyMs: Date.now() - started,
+        usage: result.usage,
+        parsed,
         usageToday: p.usageToday,
-        ...smoke,
       });
     } catch (error) {
       results.push({
@@ -247,13 +271,13 @@ export async function verifyProviders(env: Env): Promise<Record<string, unknown>
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });
-    } finally {
-      await updateAiGatewaySettings(env, {
-        ai_primary_provider: prevPrimary,
-        ai_primary_model: prevModel,
-      });
     }
   }
+
+  await updateAiGatewaySettings(env, {
+    ai_primary_provider: prevPrimary,
+    ai_primary_model: prevModel,
+  });
 
   const okCount = results.filter((r) => r.ok).length;
   return {
