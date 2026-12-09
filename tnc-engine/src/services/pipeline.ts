@@ -206,12 +206,20 @@ export async function runPipeline(
           }
           throw error;
         }
-        // Quality gate: refuse nav scrapes / entity garbage / too-short titles before publish.
+        // Quality gate: refuse nav scrapes / share-button chrome / entity garbage.
+        const title = edited.title.trim();
+        const body = edited.content.trim();
         const titleOk =
-          edited.title.trim().length >= 10 &&
-          !/&#\d+;|&#x[0-9a-f]+;/i.test(edited.title) &&
-          !/^(本院|公告|新聞|更多|回首頁)/.test(edited.title.trim()) &&
-          edited.content.trim().length >= 60;
+          title.length >= 10 &&
+          !/&#\d+;|&#x[0-9a-f]+;/i.test(title) &&
+          !/^(本院|公告|新聞|更多|回首頁)/.test(title) &&
+          !/分享到|另開新視窗|facebook|twitter|google\+|列印本頁|友善列印/i.test(title) &&
+          !/隱私權保護|資通安全政策|全球資訊網提供|網站導覽|無障礙/i.test(title) &&
+          !/javascript:/i.test(body) &&
+          !/CountCusOD|分享到twitter|分享到Facebook/i.test(body) &&
+          body.length >= 60 &&
+          // Reject items whose "detail URL" is not a real http(s) page.
+          (!item.url || /^https?:\/\//i.test(item.url));
         if (!titleOk) {
           stats.failed += 1;
           await bumpMetric(env, `${metricPrefix}failed`, 1);
@@ -222,7 +230,7 @@ export async function runPipeline(
             .run();
           await writeJobRun(env, 'quality_gate', 'rejected', {
             itemId: item.id,
-            title: edited.title.slice(0, 80),
+            title: title.slice(0, 80),
           });
           continue;
         }
@@ -239,7 +247,9 @@ export async function runPipeline(
         const article = await createArticle(env, {
           title: edited.title,
           excerpt: edited.excerpt,
-          content: `${edited.content}\n\n【來源】${edited.sourceAttribution}${item.url ? `\n${item.url}` : ''}\n【查證】${verification.reason}（${verification.sourceCount} 來源）`,
+          content: `${edited.content}\n\n【來源】 ${edited.sourceAttribution}${
+            item.url && !edited.sourceAttribution.includes(item.url) ? ` ${item.url}` : ''
+          }\n【查證】 ${verification.reason}（${verification.sourceCount} 來源）`,
           category: edited.category,
           tags: edited.tags,
           sourceName: meta.name,

@@ -39,6 +39,12 @@ import { getAiGatewayStatus, updateAiGatewaySettings } from './services/ai-gatew
 import { parseNumberSetting } from './services/ai-gateway/quota';
 import { cleanupTestLane } from './services/cleanup-test';
 import { runCollection } from './services/collect';
+import {
+  coverStockStats,
+  maybeRefillCoverStock,
+  seedCoverStock,
+} from './services/cover-stock';
+import { resolveCoverImage } from './services/media';
 import { runPipeline } from './services/pipeline';
 import { publishArticle } from './services/publish';
 import {
@@ -453,13 +459,15 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
   }
 
   if (request.method === 'POST' && path === '/v1/admin/social/retry') {
+    // Queue at most one Threads job so min-interval soft-defer can drain cleanly.
     const pending = await env.DB.prepare(
       `SELECT id, article_id FROM social_posts
        WHERE platform = 'threads'
          AND status IN ('pending', 'failed')
          AND (next_retry_at IS NULL OR next_retry_at <= ?)
          AND attempt_count < 5
-       ORDER BY created_at ASC LIMIT 20`,
+         AND external_id IS NULL
+       ORDER BY created_at ASC LIMIT 1`,
     )
       .bind(nowIso())
       .all<{ id: string; article_id: string }>();
@@ -497,6 +505,52 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
     }
     const result = await runPipeline(env, mode);
     return json({ ok: true, result });
+  }
+
+  if (request.method === 'GET' && path === '/v1/admin/covers/stock') {
+    return json({ ok: true, stock: await coverStockStats(env) });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/covers/seed') {
+    const body = await readJsonBody<{ maxStore?: number; async?: boolean }>(request).catch(
+      () => ({}) as { maxStore?: number; async?: boolean },
+    );
+    const maxStore = Math.max(10, Math.min(Number(body.maxStore) || 80, 200));
+    if (body.async) {
+      await env.JOB_QUEUE.send({ type: 'seed_covers', maxStore } satisfies QueueJob);
+      return json({ ok: true, queued: true, maxStore });
+    }
+    const result = await seedCoverStock(env, { maxStore });
+    return json({ ok: true, result, stock: await coverStockStats(env) });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/covers/refresh-published') {
+    const body = await readJsonBody<{ limit?: number }>(request).catch(() => ({ limit: 20 }));
+    const limit = Math.max(1, Math.min(Number(body.limit) || 20, 50));
+    const rows = await env.DB.prepare(
+      `SELECT id, title, category, cover_url, cover_license FROM articles
+       WHERE status = 'published' AND is_test = 0
+         AND (cover_url IS NULL OR cover_url LIKE '%/cards/%' OR cover_license = 'tnc-owned')
+       ORDER BY published_at DESC LIMIT ?`,
+    )
+      .bind(limit)
+      .all<{ id: string; title: string; category: string; cover_url: string | null; cover_license: string | null }>();
+    const updated: Array<Record<string, unknown>> = [];
+    for (const row of rows.results || []) {
+      const cover = await resolveCoverImage(env, {
+        title: row.title,
+        category: row.category || '社會',
+        articleId: row.id,
+      });
+      if (cover.usedBrandedCard) continue;
+      await updateArticle(env, row.id, {
+        coverUrl: cover.coverUrl,
+        ogImage: cover.coverUrl,
+        coverLicense: cover.coverLicense,
+      });
+      updated.push({ id: row.id, coverUrl: cover.coverUrl, license: cover.coverLicense, fromStock: cover.fromStock });
+    }
+    return json({ ok: true, updated: updated.length, items: updated, stock: await coverStockStats(env) });
   }
 
   if (request.method === 'GET' && path === '/v1/admin/jobs') {
@@ -693,6 +747,9 @@ export default {
         } else if (job.type === 'collect_sources' || job.type === 'run_pipeline') {
           const mode = job.mode || ((await isPipelineTestMode(env)) ? 'test' : 'live');
           await runPipeline(env, mode);
+        } else if (job.type === 'seed_covers') {
+          if (job.maxStore) await seedCoverStock(env, { maxStore: job.maxStore });
+          else await maybeRefillCoverStock(env);
         }
         processed += 1;
         message.ack();
@@ -747,11 +804,14 @@ export default {
         await env.JOB_QUEUE.send({ type: 'run_pipeline', mode } satisfies QueueJob);
         // Drain deferred Threads posts between pipeline ticks (respects min interval).
         await env.JOB_QUEUE.send({ type: 'retry_social' } satisfies QueueJob);
+        // Keep copyright-free cover pool topped up without blocking the pipeline.
+        await env.JOB_QUEUE.send({ type: 'seed_covers', maxStore: 60 } satisfies QueueJob);
         await writeJobRun(env, 'scheduled_tick', 'queued_pipeline', {
           cron: controller.cron,
           mode,
           isolationMinIntervalSec: isolation.minIntervalSec,
           socialRetryQueued: true,
+          coverSeedQueued: true,
         });
       })(),
     );

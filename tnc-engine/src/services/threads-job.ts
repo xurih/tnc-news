@@ -42,7 +42,11 @@ export async function runThreadsPublishJob(
   } catch (error) {
     // Soft rate/quota limits: keep pending so cron/retry can drain without burning attempts.
     if (error instanceof EngineError && (error.code === 'threads_rate' || error.code === 'threads_quota')) {
-      const retryAt = new Date(Date.now() + 120_000).toISOString();
+      const waitMatch = error.message.match(/wait (\d+)s/i);
+      const waitSec = error.code === 'threads_quota'
+        ? 3600
+        : Math.max(Number(waitMatch?.[1] || 120), 15);
+      const retryAt = new Date(Date.now() + waitSec * 1000).toISOString();
       await env.DB.prepare(
         `UPDATE social_posts SET status = 'pending', error_message = ?, next_retry_at = ?, updated_at = ?
          WHERE id = ?`,

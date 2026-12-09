@@ -216,13 +216,22 @@ async function collectHtmlList(source: SourceRow): Promise<CollectedItem[]> {
     const title = stripTags(m[2]);
     if (!title || title.length < 10 || title.length > 120) continue;
     if (/^(首頁|回上頁|更多|下一頁|上一頁|Home|More|RSS|English)$/i.test(title)) continue;
-    if (!/新聞|公告|發布|說明|啟動|通過|核定|警|災|交通|政策|會議|聲明|訊息|注意|開幕|宣導/.test(title) &&
+    // Reject social share chrome / UI widgets scraped as "news".
+    if (/分享到|另開新視窗|facebook|twitter|google\+|line分享|列印|友善列印|轉寄好友/i.test(title)) {
+      continue;
+    }
+    if (/隱私權|網站地圖|全球資訊網|會員登入|忘記密碼|無障礙|browser.*not.*support/i.test(title)) {
+      continue;
+    }
+    if (!/新聞|公告|發布|說明|啟動|通過|核定|警|災|交通|政策|會議|聲明|訊息|注意|開幕|宣導|明細|原則|名單/.test(title) &&
         title.length < 16) {
       continue;
     }
     let url: string;
     try {
+      if (/^javascript:/i.test(href) || href.startsWith('#')) continue;
       url = href.startsWith('http') ? href : new URL(href, base).toString();
+      if (/^javascript:/i.test(url)) continue;
     } catch {
       continue;
     }

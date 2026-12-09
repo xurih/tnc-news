@@ -8,13 +8,26 @@ function esc(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function linkifyEscaped(text: string): string {
+  // text is already HTML-escaped; turn bare http(s) URLs into clickable links.
+  return text.replace(
+    /https?:\/\/[^\s<>"'）)\]]+/g,
+    (url) => {
+      const href = url.replace(/&amp;/g, '&');
+      return `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+    },
+  );
+}
+
 function toParagraphHtml(content: string): string {
   const parts = content
     .split(/\n{2,}/)
     .map((p) => p.trim())
     .filter(Boolean);
   if (!parts.length) return '<p></p>';
-  return parts.map((p) => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join('\n');
+  return parts
+    .map((p) => `<p>${linkifyEscaped(esc(p)).replace(/\n/g, '<br>')}</p>`)
+    .join('\n');
 }
 
 export function renderArticleHtml(env: Env, article: PublicArticle): string {
@@ -85,10 +98,14 @@ export function renderArticleHtml(env: Env, article: PublicArticle): string {
   h1 { font-size: clamp(1.6rem, 3vw, 2.1rem); line-height: 1.3; margin: 0 0 12px; }
   .excerpt { color: #999; font-size: 1.05rem; line-height: 1.7; font-style: italic; padding-bottom: 18px; border-bottom: 1px solid #222; margin-bottom: 18px; }
   .meta { display: flex; flex-wrap: wrap; gap: 14px; color: #666; font-size: 0.82rem; margin-bottom: 22px; }
+  .meta a { color: #aaa; text-decoration: underline; text-underline-offset: 2px; }
+  .meta a:hover { color: #fff; }
   .cover { width: 100%; border-radius: 12px; overflow: hidden; margin-bottom: 24px; }
-  .cover img { width: 100%; display: block; max-height: 480px; object-fit: cover; }
+  .cover img { width: 100%; display: block; max-height: 480px; object-fit: cover; filter: grayscale(1); }
   .body { font-size: 1.02rem; line-height: 1.9; color: #ddd; }
   .body p { margin: 0 0 18px; }
+  .body a { color: #d0d0d0; text-decoration: underline; text-underline-offset: 3px; word-break: break-all; }
+  .body a:hover { color: #fff; }
   .share { margin-top: 32px; padding-top: 20px; border-top: 1px solid #222; display: flex; gap: 10px; flex-wrap: wrap; }
   .share a { color: #bbb; text-decoration: none; border: 1px solid #333; border-radius: 8px; padding: 8px 12px; font-size: 0.85rem; }
 </style>
@@ -105,7 +122,13 @@ export function renderArticleHtml(env: Env, article: PublicArticle): string {
     <div class="meta">
       <span>${esc(article.author || 'TNC 編輯')}</span>
       <span>${esc(published)}</span>
-      ${article.sourceName ? `<span>來源：${esc(article.sourceName)}</span>` : ''}
+      ${
+        article.sourceName
+          ? article.sourceUrl
+            ? `<span>來源：<a href="${esc(article.sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(article.sourceName)}</a></span>`
+            : `<span>來源：${esc(article.sourceName)}</span>`
+          : ''
+      }
     </div>
     ${
       article.image
