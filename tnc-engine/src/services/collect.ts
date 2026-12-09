@@ -115,7 +115,7 @@ function parseRssItems(xml: string): Array<{
       return {
         title: stripTags(title),
         link: stripTags(link),
-        description: stripTags(description).slice(0, 1200),
+        description: stripTags(description).slice(0, 4000),
         guid: stripTags(guid),
         pubDate: pubDate ? stripTags(pubDate) : null,
         imageUrl,

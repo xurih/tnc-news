@@ -32,7 +32,7 @@ export const WORKERS_AI_ACCOUNT_FREE_NEURONS_PER_DAY = 10_000;
 /** Hard TNC-only backup ceiling when Workers AI is optionally enabled. */
 export const TNC_WORKERS_AI_NEURON_CAP = 1_500;
 /** Default max output tokens used for worst-case preflight when request omits it. */
-export const DEFAULT_MAX_OUTPUT_TOKENS = 900;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 1800;
 
 export { estimateTokensFromText };
 

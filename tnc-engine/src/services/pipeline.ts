@@ -4,7 +4,7 @@ import { bumpMetric } from '../db/metrics';
 import { getSetting, isEmergencyStopped, setSetting } from '../db/settings';
 import type { Env } from '../env';
 import { newId, nowIso } from '../http';
-import { AiQuotaPausedError, editStoryWithAi } from './ai-edit';
+import { AiQuotaPausedError, editStoryWithAi, looksTruncated } from './ai-edit';
 import { runCollection } from './collect';
 import { resolveCoverImage } from './media';
 import { publishArticle } from './publish';
@@ -225,6 +225,7 @@ export async function runPipeline(
           !/javascript:/i.test(body) &&
           !/CountCusOD|分享到twitter|分享到Facebook/i.test(body) &&
           body.length >= 60 &&
+          !looksTruncated(body) &&
           // Reject items whose "detail URL" is not a real http(s) page.
           (!item.url || /^https?:\/\//i.test(item.url));
         if (!titleOk) {

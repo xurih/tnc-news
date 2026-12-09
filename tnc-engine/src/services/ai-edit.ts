@@ -86,6 +86,22 @@ function extractJson(text: string): Partial<EditedStory> | null {
   }
 }
 
+/** Detect mid-sentence cutoffs from truncated model output. */
+export function looksTruncated(text: string): boolean {
+  const raw = String(text || '').trim();
+  // Ignore boilerplate that often follows a cut-off narrative.
+  const t = raw
+    .split(/\n*詳細內容請參閱/)[0]
+    .split(/\n*本報導依據公開資料/)[0]
+    .trim();
+  if (t.length < 50) return true;
+  if (/[，、：:；;及與並而的了在為把被將於和]$/.test(t)) return true;
+  if (!/[。！？!?]/.test(t)) return true;
+  // Has punctuation overall but last sentence incomplete.
+  if (!/[。！？!?」』]$/.test(t) && t.length > 80) return true;
+  return false;
+}
+
 function buildPrompt(draft: SourceDraft): string {
   return `你是 TNC NEWS（台灣網路觀察新聞網）編輯。請把下列政府／授權公開資料改寫成繁體中文新聞草稿。
 規則：
@@ -96,6 +112,8 @@ function buildPrompt(draft: SourceDraft): string {
 5. 標題務實，不要聳動誇大。
 6. category 只能是：即時、社會、國際、科技、娛樂、體育、生活。一般政府／縣市／部會公告歸「社會」或「國際」（外交／海外），「即時」僅用於突發災防警報。
 7. 若涉及重大傷亡、治安敏感，needsReview=true 且 riskLevel=high。
+8. content 必須寫完整，至少兩段完整句子，每段以句號結尾；禁止在「，／並／與／的」等處中途截斷。
+9. 若來源資料不足，仍須輸出完整可讀短稿，並清楚說明細節請見原始公告連結，不可留下半句。
 只輸出 JSON：
 {"title":"","excerpt":"","content":"","category":"","tags":[],"riskLevel":"normal|high","needsReview":false,"sourceAttribution":""}
 
@@ -111,30 +129,69 @@ function buildPrompt(draft: SourceDraft): string {
  * On free-quota pause: throws AiQuotaPausedError so pipeline keeps the queue (no paid spend).
  * On provider failure: optional template only when pause_on_quota is not forcing hold.
  */
+async function expandDraftFromUrl(draft: SourceDraft): Promise<SourceDraft> {
+  if (!draft.url || (draft.summary || '').trim().length >= 500) return draft;
+  try {
+    const res = await fetch(draft.url, {
+      headers: {
+        'user-agent': 'TNC-NewsBot/1.0 (+https://taiwannc.com; news desk)',
+        accept: 'text/html,application/xhtml+xml',
+      },
+      redirect: 'follow',
+    });
+    if (!res.ok) return draft;
+    const html = await res.text();
+    const text = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 2800);
+    if (text.length > (draft.summary || '').length + 80) {
+      return { ...draft, summary: text };
+    }
+  } catch {
+    // keep original summary
+  }
+  return draft;
+}
+
 export async function editStoryWithAi(env: Env, draft: SourceDraft): Promise<EditedStory> {
   const pauseOnQuota = (await getSetting(env, 'ai_pause_on_quota', 'true')) !== 'false';
+  const enriched = await expandDraftFromUrl(draft);
 
-  try {
-    const result = await gatewayComplete(env, {
+  const fallback = heuristicEdit(enriched);
+  const runOnce = async (maxTokens: number) =>
+    gatewayComplete(env, {
       messages: [
         {
           role: 'system',
-          content: 'You are a careful Taiwanese news desk editor. Output JSON only in Traditional Chinese.',
+          content:
+            'You are a careful Taiwanese news desk editor. Output JSON only in Traditional Chinese. Never truncate content mid-sentence.',
         },
-        { role: 'user', content: buildPrompt(draft) },
+        { role: 'user', content: buildPrompt(enriched) },
       ],
-      maxTokens: 900,
+      maxTokens,
       temperature: 0.2,
     });
 
-    const parsed = extractJson(result.text);
-    if (!parsed?.title || !parsed?.content) {
-      await bumpMetric(env, 'ai_failed', 1);
-      await bumpMetric(env, 'template_edited', 1);
-      return heuristicEdit(draft);
+  try {
+    let result = await runOnce(1800);
+    let parsed = extractJson(result.text);
+    if (parsed?.content && looksTruncated(parsed.content)) {
+      // One retry with a higher budget before falling back to template.
+      result = await runOnce(2400);
+      parsed = extractJson(result.text);
     }
 
-    const fallback = heuristicEdit(draft);
+    if (!parsed?.title || !parsed?.content || looksTruncated(parsed.content)) {
+      await bumpMetric(env, 'ai_failed', 1);
+      await bumpMetric(env, 'template_edited', 1);
+      return fallback;
+    }
+
     const edited: EditedStory = {
       title: parsed.title.trim().slice(0, 70),
       excerpt: (parsed.excerpt || fallback.excerpt).trim().slice(0, 180),
