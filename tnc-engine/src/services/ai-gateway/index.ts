@@ -2,7 +2,11 @@ import { bumpMetric } from '../../db/metrics';
 import { getSetting, setSetting } from '../../db/settings';
 import type { Env } from '../../env';
 import { newId, nowIso } from '../../http';
-import { isWhitelistedFreeModel, listWhitelistedFreeModels } from './free-models';
+import {
+  isPaidModelRoute,
+  isWhitelistedFreeModel,
+  listWhitelistedFreeModels,
+} from './free-models';
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   estimateWorstCaseUsage,
@@ -52,7 +56,11 @@ async function providerFlags(env: Env, id: AiProviderId) {
   const enabled =
     (await getSetting(env, `provider_${id}_enabled`, 'false')) === 'true';
   const termsOk = (await getSetting(env, `provider_${id}_terms_ok`, 'false')) === 'true';
-  return { enabled, termsOk };
+  const freeAccountOk =
+    (await getSetting(env, `provider_${id}_free_account_ok`, 'false')) === 'true';
+  const forbidPaidRoutes =
+    (await getSetting(env, `provider_${id}_forbid_paid_routes`, 'true')) !== 'false';
+  return { enabled, termsOk, freeAccountOk, forbidPaidRoutes };
 }
 
 export async function listProviderHealth(env: Env): Promise<ProviderHealth[]> {
@@ -108,17 +116,21 @@ export async function listProviderHealth(env: Env): Promise<ProviderHealth[]> {
   const out: ProviderHealth[] = [];
   for (const d of defs) {
     const flags = await providerFlags(env, d.id);
-    // In free-only mode, paid-only providers stay non-ready even if enabled.
+    // FREE_ONLY requires free-account confirmation + paid routes forbidden.
     const ready =
       flags.enabled &&
       flags.termsOk &&
       d.secretConfigured &&
-      (d.freeCapable || !freeOnly);
+      (d.freeCapable || !freeOnly) &&
+      (!freeOnly || flags.freeAccountOk) &&
+      (!freeOnly || flags.forbidPaidRoutes);
     out.push({
       id: d.id,
       label: PROVIDER_LABELS[d.id],
       enabled: flags.enabled,
       termsOk: flags.termsOk,
+      freeAccountOk: flags.freeAccountOk,
+      forbidPaidRoutes: flags.forbidPaidRoutes,
       secretConfigured: d.secretConfigured,
       freeCapable: d.freeCapable,
       ready,
@@ -279,7 +291,12 @@ async function completeWithProvider(
         freeNeuronLimit,
         allowPaid,
       });
-    case 'groq':
+    case 'groq': {
+      const forbidPaid =
+        (await getSetting(env, 'provider_groq_forbid_paid_routes', 'true')) !== 'false';
+      if (forbidPaid && isPaidModelRoute('groq', model)) {
+        throw new AiProviderDisabledError(`Groq paid route blocked: ${model}`);
+      }
       return runOpenAiCompatibleCompletion({
         provider: 'groq',
         baseUrl: 'https://api.groq.com/openai/v1',
@@ -287,7 +304,13 @@ async function completeWithProvider(
         model,
         req,
       });
-    case 'nvidia':
+    }
+    case 'nvidia': {
+      const forbidPaid =
+        (await getSetting(env, 'provider_nvidia_forbid_paid_routes', 'true')) !== 'false';
+      if (forbidPaid && isPaidModelRoute('nvidia', model)) {
+        throw new AiProviderDisabledError(`NVIDIA paid route blocked: ${model}`);
+      }
       return runOpenAiCompatibleCompletion({
         provider: 'nvidia',
         baseUrl: 'https://integrate.api.nvidia.com/v1',
@@ -295,7 +318,15 @@ async function completeWithProvider(
         model,
         req,
       });
-    case 'openrouter':
+    }
+    case 'openrouter': {
+      const forbidPaid =
+        (await getSetting(env, 'provider_openrouter_forbid_paid_routes', 'true')) !== 'false';
+      if (forbidPaid && isPaidModelRoute('openrouter', model)) {
+        throw new AiProviderDisabledError(
+          `OpenRouter paid route blocked: ${model}. Use a :free model only.`,
+        );
+      }
       return runOpenAiCompatibleCompletion({
         provider: 'openrouter',
         baseUrl: 'https://openrouter.ai/api/v1',
@@ -306,13 +337,24 @@ async function completeWithProvider(
           'HTTP-Referer': env.SITE_PUBLIC_URL || 'https://taiwannc.com',
           'X-Title': 'TNC NEWS',
         },
+        // Refuse provider-side paid fallbacks when free-only routing is required.
+        extraBody: forbidPaid
+          ? { provider: { allow_fallbacks: false, require_parameters: false } }
+          : undefined,
       });
-    case 'gemini':
+    }
+    case 'gemini': {
+      const forbidPaid =
+        (await getSetting(env, 'provider_gemini_forbid_paid_routes', 'true')) !== 'false';
+      if (forbidPaid && isPaidModelRoute('gemini', model)) {
+        throw new AiProviderDisabledError(`Gemini paid route blocked: ${model}`);
+      }
       return runGeminiCompletion({
         apiKey: env.GEMINI_API_KEY!.trim(),
         model,
         req,
       });
+    }
     case 'ollama': {
       const base = (await getSetting(env, 'ollama_base_url', '')).trim();
       return runOpenAiCompatibleCompletion({
@@ -368,6 +410,7 @@ export async function gatewayComplete(
     if (!trimmed) return;
     if (attempts.some((a) => a.provider === provider && a.model === trimmed)) return;
     if (freeOnly && !isWhitelistedFreeModel(provider, trimmed)) return;
+    if (freeOnly && isPaidModelRoute(provider, trimmed)) return;
     attempts.push({ provider, model: trimmed });
   };
 
@@ -443,6 +486,10 @@ export async function gatewayComplete(
 
     if (freeOnly && !isWhitelistedFreeModel(attempt.provider, attempt.model)) {
       errors.push(`${attempt.provider}/${attempt.model}: not on FREE_ONLY whitelist`);
+      continue;
+    }
+    if (freeOnly && isPaidModelRoute(attempt.provider, attempt.model)) {
+      errors.push(`${attempt.provider}/${attempt.model}: paid route forbidden`);
       continue;
     }
 
@@ -533,33 +580,45 @@ export async function gatewayComplete(
 
       const callUsage =
         error instanceof AiProviderCallError && error.usage ? error.usage : undefined;
-      const hasSpend =
+      const hasKnownUsage =
         callUsage &&
         (callUsage.neurons > 0 || callUsage.promptTokens > 0 || callUsage.completionTokens > 0);
 
-      await settleReservation(
+      // After a provider invoke, unknown usage must conservatively consume the reserved worst-case.
+      const settle = await settleReservation(
         env,
         reservation,
-        hasSpend
+        hasKnownUsage
           ? {
               neurons: callUsage.neurons,
               calls: 1,
               costUsd: freeOnly ? 0 : callUsage.costUsd,
             }
           : null,
+        hasKnownUsage ? undefined : { unknownAfterCall: true },
       );
 
       await logUsage(env, {
         provider: attempt.provider,
         model: attempt.model,
         status: 'failed',
-        promptTokens: callUsage?.promptTokens || 0,
-        completionTokens: callUsage?.completionTokens || 0,
-        neurons: callUsage?.neurons || 0,
+        promptTokens: callUsage?.promptTokens || (settle === 'committed_conservative' ? worst.promptTokens : 0),
+        completionTokens:
+          callUsage?.completionTokens ||
+          (settle === 'committed_conservative' ? worst.maxOutputTokens : 0),
+        neurons:
+          callUsage?.neurons ||
+          (settle === 'committed_conservative' ? reservation.neurons : 0),
         costUsd: callUsage?.costUsd || 0,
         freeTier: callUsage?.freeTier ?? true,
         reservationId: reservation.id,
-        errorMessage: (error instanceof Error ? error.message : String(error)).slice(0, 500),
+        errorMessage: [
+          error instanceof Error ? error.message : String(error),
+          settle === 'committed_conservative' ? '[conservative_reserved_usage]' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .slice(0, 500),
       });
 
       errors.push(
@@ -587,16 +646,28 @@ export async function updateAiGatewaySettings(
     'account_isolation_mode',
     'provider_workers_ai_enabled',
     'provider_workers_ai_terms_ok',
+    'provider_workers_ai_free_account_ok',
+    'provider_workers_ai_forbid_paid_routes',
     'provider_groq_enabled',
     'provider_groq_terms_ok',
+    'provider_groq_free_account_ok',
+    'provider_groq_forbid_paid_routes',
     'provider_nvidia_enabled',
     'provider_nvidia_terms_ok',
+    'provider_nvidia_free_account_ok',
+    'provider_nvidia_forbid_paid_routes',
     'provider_openrouter_enabled',
     'provider_openrouter_terms_ok',
+    'provider_openrouter_free_account_ok',
+    'provider_openrouter_forbid_paid_routes',
     'provider_gemini_enabled',
     'provider_gemini_terms_ok',
+    'provider_gemini_free_account_ok',
+    'provider_gemini_forbid_paid_routes',
     'provider_ollama_enabled',
     'provider_ollama_terms_ok',
+    'provider_ollama_free_account_ok',
+    'provider_ollama_forbid_paid_routes',
   ];
   const stringKeys = [
     'ai_primary_provider',

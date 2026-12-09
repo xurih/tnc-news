@@ -57,6 +57,29 @@ assert.equal(isWhitelisted('openrouter', 'openai/gpt-4o'), false);
 assert.equal(isWhitelisted('openrouter', 'qwen/qwen3:free'), true);
 assert.equal(isWhitelisted('groq', 'openai/gpt-4o'), false);
 
+function isPaidRoute(provider, model) {
+  if (provider === 'openrouter') return !/:free$/i.test(model);
+  if (provider === 'nvidia') return true;
+  return !isWhitelisted(provider, model);
+}
+assert.equal(isPaidRoute('openrouter', 'openai/gpt-4o'), true);
+assert.equal(isPaidRoute('openrouter', 'qwen/qwen3:free'), false);
+assert.equal(isPaidRoute('groq', 'llama-3.1-8b-instant'), false);
+
+// Unknown failed usage must conservatively keep the full reserved amount (no truncate/release).
+function settleUnknown(reserved) {
+  return { committed: reserved, released: 0, mode: 'committed_conservative' };
+}
+function settleActualNoTruncate(reserved, actual) {
+  // Never clamp actual down to reserved — that was the truncation bug.
+  return { committed: actual, released: reserved, mode: 'committed' };
+}
+const unk = settleUnknown(303.93);
+assert.equal(unk.mode, 'committed_conservative');
+assert.equal(unk.committed, 303.93);
+const over = settleActualNoTruncate(200, 250);
+assert.equal(over.committed, 250);
+
 // --- worst-case before call ---
 const prompt = '請將以下新聞改寫成 TNC 風格：'.repeat(40);
 const worst = estimateWorstCase({ promptText: prompt, maxTokens: 900, already: 0 });

@@ -43,9 +43,13 @@ export interface ProviderHealth {
   label: string;
   enabled: boolean;
   termsOk: boolean;
+  /** Operator confirmed this is a free-tier / non-billing account. */
+  freeAccountOk: boolean;
+  /** When true, paid model routes are refused before any API call. */
+  forbidPaidRoutes: boolean;
   secretConfigured: boolean;
   freeCapable: boolean;
-  /** Ready for live calls: enabled + terms + secret (Workers AI uses binding). */
+  /** Ready for live calls: enabled + terms + free-account + secret (Workers AI uses binding). */
   ready: boolean;
   models: string[];
   notes: string;

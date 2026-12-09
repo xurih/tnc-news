@@ -284,21 +284,23 @@
         <button class="btn btn-primary" id="run-pipeline-test">執行測試流水線</button>
       </div>
       <h3>供應商狀態</h3>
-      <table><thead><tr><th>供應商</th><th>啟用</th><th>條款確認</th><th>密鑰</th><th>就緒</th><th>說明</th><th>操作</th></tr></thead><tbody>
+      <table><thead><tr><th>供應商</th><th>啟用</th><th>條款</th><th>免費帳號</th><th>禁付費路由</th><th>密鑰</th><th>就緒</th><th>操作</th></tr></thead><tbody>
         ${providers.map((p) => `<tr>
-          <td>${esc(p.label)}<br/><code>${esc(p.id)}</code></td>
+          <td>${esc(p.label)}<br/><code>${esc(p.id)}</code><div class="muted">${esc(p.notes)}</div></td>
           <td>${p.enabled ? '是' : '否'}</td>
           <td>${p.termsOk ? '是' : '否'}</td>
+          <td>${p.freeAccountOk ? '是' : '否'}</td>
+          <td>${p.forbidPaidRoutes !== false ? '是' : '否'}</td>
           <td>${p.secretConfigured ? '已設定' : '未設定'}</td>
           <td>${p.ready ? '就緒' : '未就緒'}</td>
-          <td class="muted">${esc(p.notes)}</td>
           <td>
             <button class="btn btn-secondary" data-prov="${esc(p.id)}" data-en="${p.enabled ? '0' : '1'}">${p.enabled ? '停用' : '啟用'}</button>
             <button class="btn btn-secondary" data-terms="${esc(p.id)}" data-ok="${p.termsOk ? '0' : '1'}">${p.termsOk ? '撤銷條款' : '確認條款'}</button>
+            <button class="btn btn-secondary" data-free="${esc(p.id)}" data-ok="${p.freeAccountOk ? '0' : '1'}">${p.freeAccountOk ? '撤銷免費帳號' : '確認免費帳號'}</button>
           </td>
-        </tr>`).join('') || '<tr><td colspan="7" class="empty">無供應商</td></tr>'}
+        </tr>`).join('') || '<tr><td colspan="8" class="empty">無供應商</td></tr>'}
       </tbody></table>
-      <p class="muted">Groq／NVIDIA／OpenRouter／Gemini／Ollama 僅預留介面；啟用前須確認帳號資格、模型授權與正式營運條款。測試產出標記 is_test，不進正式官網。</p>
+      <p class="muted">外部供應商須確認免費帳號＋禁止付費路由；Workers AI 維持停用以免影響同帳號其他平台。設定 Wrangler Secrets（GROQ_API_KEY／GEMINI_API_KEY／OPENROUTER_API_KEY）後再做正式串接驗收。測試產出標記 is_test，不進正式官網。</p>
     </div>`;
 
     $('save-ai-gateway').onclick = async () => {
@@ -359,6 +361,28 @@
         await api('/v1/admin/ai/gateway', {
           method: 'POST',
           body: JSON.stringify({ [`provider_${id}_terms_ok`]: ok }),
+        });
+        await renderAi();
+      };
+    });
+    viewEl.querySelectorAll('[data-free]').forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.free;
+        const ok = btn.dataset.ok === '1';
+        if (
+          ok &&
+          !confirm(
+            `確認 ${id} 為免費帳號／免費額度，且不會自動走付費路由？（Workers AI 請維持停用以避免影響其他平台）`,
+          )
+        ) {
+          return;
+        }
+        await api('/v1/admin/ai/gateway', {
+          method: 'POST',
+          body: JSON.stringify({
+            [`provider_${id}_free_account_ok`]: ok,
+            [`provider_${id}_forbid_paid_routes`]: true,
+          }),
         });
         await renderAi();
       };

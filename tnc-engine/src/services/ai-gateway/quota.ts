@@ -216,26 +216,41 @@ export async function releaseReservation(env: Env, reservation: Reservation): Pr
     .run();
 }
 
+export type SettleOutcome = 'committed' | 'committed_conservative' | 'released';
+
 /**
- * Settle a reservation after a provider call:
- * - with usage → commit actual (even on failure) so spent free quota is not lost
- * - without usage → release the worst-case hold
- * Actuals are clamped to the reserved ceiling so a buggy provider cannot inflate beyond preflight.
+ * Settle a reservation after a provider call.
+ * - known usage → commit full actual (never truncate; under-reserve is corrected by committing more)
+ * - unknown usage after a call was attempted → conservatively commit the full reserved worst-case
+ * - no call / cancelled before invoke → release
  */
 export async function settleReservation(
   env: Env,
   reservation: Reservation,
   actual: { neurons: number; calls?: number; costUsd?: number } | null,
-): Promise<'committed' | 'released'> {
+  opts?: { unknownAfterCall?: boolean },
+): Promise<SettleOutcome> {
+  const freeOnly = (await getSetting(env, 'free_only_mode', 'true')) !== 'false';
+
+  if (opts?.unknownAfterCall) {
+    await commitReservation(env, reservation, {
+      neurons: reservation.neurons,
+      calls: reservation.calls,
+      costUsd: freeOnly ? 0 : reservation.costUsd,
+    });
+    return 'committed_conservative';
+  }
+
   if (!actual) {
     await releaseReservation(env, reservation);
     return 'released';
   }
-  const freeOnly = (await getSetting(env, 'free_only_mode', 'true')) !== 'false';
+
+  // Do NOT clamp actual below/above reserved — truncation under-counts real spend.
   await commitReservation(env, reservation, {
-    neurons: Math.min(Math.max(0, actual.neurons), reservation.neurons),
-    calls: Math.min(Math.max(1, actual.calls ?? 1), reservation.calls),
-    costUsd: freeOnly ? 0 : Math.min(Math.max(0, actual.costUsd ?? 0), reservation.costUsd),
+    neurons: Math.max(0, actual.neurons),
+    calls: Math.max(1, actual.calls ?? 1),
+    costUsd: freeOnly ? 0 : Math.max(0, actual.costUsd ?? 0),
   });
   return 'committed';
 }

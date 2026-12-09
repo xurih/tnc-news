@@ -56,6 +56,23 @@ export function isWhitelistedFreeModel(provider: AiProviderId, model: string): b
   return allow.has(normalizeModelId(id));
 }
 
+/** True when the model id is a paid / billable route that FREE_ONLY must refuse. */
+export function isPaidModelRoute(provider: AiProviderId, model: string): boolean {
+  const id = model.trim();
+  if (!id) return true;
+  if (provider === 'openrouter') {
+    return !/:free$/i.test(id);
+  }
+  if (provider === 'nvidia') {
+    // NIM free credits are not treated as a guaranteed free route.
+    return true;
+  }
+  if (provider === 'ollama') {
+    return false;
+  }
+  return !isWhitelistedFreeModel(provider, id);
+}
+
 export function listWhitelistedFreeModels(provider: AiProviderId): string[] {
   const allow = FREE_MODEL_ALLOWLIST[provider];
   if (!allow) return [];

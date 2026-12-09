@@ -32,6 +32,7 @@ export async function runOpenAiCompatibleCompletion(opts: {
   model: string;
   req: AiCompletionRequest;
   extraHeaders?: Record<string, string>;
+  extraBody?: Record<string, unknown>;
 }): Promise<AiCompletionResult> {
   const url = `${opts.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const promptFallback = estimateTokensFromText(opts.req.messages.map((m) => m.content).join('\n'));
@@ -48,6 +49,7 @@ export async function runOpenAiCompatibleCompletion(opts: {
       messages: opts.req.messages,
       max_tokens: opts.req.maxTokens ?? 900,
       temperature: opts.req.temperature ?? 0.2,
+      ...opts.extraBody,
     }),
   });
 
