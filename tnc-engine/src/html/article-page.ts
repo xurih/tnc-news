@@ -101,7 +101,7 @@ export function renderArticleHtml(env: Env, article: PublicArticle): string {
   .meta a { color: #aaa; text-decoration: underline; text-underline-offset: 2px; }
   .meta a:hover { color: #fff; }
   .cover { width: 100%; border-radius: 12px; overflow: hidden; margin-bottom: 24px; }
-  .cover img { width: 100%; display: block; max-height: 480px; object-fit: cover; filter: grayscale(1); }
+  .cover img { width: 100%; display: block; max-height: 480px; object-fit: cover; }
   .body { font-size: 1.02rem; line-height: 1.9; color: #ddd; }
   .body p { margin: 0 0 18px; }
   .body a { color: #d0d0d0; text-decoration: underline; text-underline-offset: 3px; word-break: break-all; }
