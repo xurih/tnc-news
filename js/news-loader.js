@@ -42,8 +42,32 @@
   }
 
   function getPageCategory() {
-    var match = /\/([^/]+)\.html$/.exec(window.location.pathname);
-    return match && CAT_PAGES[match[1]] ? CAT_PAGES[match[1]] : null;
+    // Cloudflare Assets serves clean URLs (/pages/society) and may 307 away from .html.
+    var match = /\/(?:pages\/)?([^/.]+)(?:\.html)?\/?$/i.exec(window.location.pathname || '');
+    var slug = match && match[1] ? match[1].toLowerCase() : '';
+    if (slug && CAT_PAGES[slug]) return CAT_PAGES[slug];
+    var bodyCat = document.body && document.body.getAttribute('data-category');
+    return bodyCat && Object.keys(CAT_PAGES).some(function(k) { return CAT_PAGES[k] === bodyCat; })
+      ? bodyCat
+      : null;
+  }
+
+  function matchesCategory(article, cat) {
+    if (!article || !cat) return false;
+    if (article.category === cat) return true;
+    var tags = article.tags || [];
+    if (tags.indexOf(cat) !== -1) return true;
+    // Soft-map 「即時」 into nav categories by title/tags keywords.
+    if (article.category === '\u5373\u6642') {
+      var blob = [article.title, article.excerpt, tags.join(' ')].join(' ');
+      if (cat === '\u793E\u6703' && /社會|縣|市|警察|防災|救災|民生|教育|醫療|公告|縣政|市政/.test(blob)) return true;
+      if (cat === '\u570B\u969B' && /國際|外交|聯合國|美國|中國|海域|大使|海外/.test(blob)) return true;
+      if (cat === '\u79D1\u6280' && /科技|AI|半導體|晶片|資安|網路|數位/.test(blob)) return true;
+      if (cat === '\u5A1B\u6A02' && /娛樂|電影|音樂|明星|綜藝/.test(blob)) return true;
+      if (cat === '\u9AD4\u80B2' && /體育|棒球|籃球|足球|奧運|中華隊/.test(blob)) return true;
+      if (cat === '\u751F\u6D3B' && /生活|旅遊|美食|天氣|消費|健康/.test(blob)) return true;
+    }
+    return false;
   }
 
   function fmtDate(val) {
@@ -149,7 +173,7 @@
     if (!sec) return;
     var grid = sec.querySelector('.cat-grid');
     if (!grid) return;
-    var items = news.filter(function(n) { return n.category === cat; }).slice(0, 2);
+    var items = news.filter(function(n) { return matchesCategory(n, cat); }).slice(0, 2);
     if (!items.length) {
       grid.innerHTML = emptyStateHtml(cat + '分類暫無新聞', '核實報導發布後將自動更新此區。');
       return;
@@ -203,7 +227,7 @@
     if (!target) return;
     var wlist = target.querySelector('.widget-news-list');
     if (!wlist) return;
-    var items = news.filter(function(n) { return n.category === cat; }).slice(0, 3);
+    var items = news.filter(function(n) { return matchesCategory(n, cat); }).slice(0, 3);
     if (!items.length) {
       wlist.innerHTML = '<div class="wn-item" style="color:#666;font-size:.85rem">暫無' + esc(cat) + '新聞</div>';
       return;
@@ -236,7 +260,7 @@
   }
 
   function renderCategoryPage(cat, news) {
-    var catNews = news.filter(function(n) { return n.category === cat; });
+    var catNews = news.filter(function(n) { return matchesCategory(n, cat); });
     renderBreakingTicker(news);
 
     var stats = document.querySelectorAll('.cat-banner-stat');

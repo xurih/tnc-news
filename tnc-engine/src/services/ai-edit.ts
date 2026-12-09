@@ -94,7 +94,7 @@ function buildPrompt(draft: SourceDraft): string {
 3. 不可抄襲其他商業媒體全文；只能根據提供來源改寫。
 4. 不可建議或使用未授權照片。
 5. 標題務實，不要聳動誇大。
-6. category 只能是：即時、社會、國際、科技、娛樂、體育、生活。
+6. category 只能是：即時、社會、國際、科技、娛樂、體育、生活。一般政府／縣市／部會公告歸「社會」或「國際」（外交／海外），「即時」僅用於突發災防警報。
 7. 若涉及重大傷亡、治安敏感，needsReview=true 且 riskLevel=high。
 只輸出 JSON：
 {"title":"","excerpt":"","content":"","category":"","tags":[],"riskLevel":"normal|high","needsReview":false,"sourceAttribution":""}
