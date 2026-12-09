@@ -804,8 +804,8 @@ export default {
         await env.JOB_QUEUE.send({ type: 'run_pipeline', mode } satisfies QueueJob);
         // Drain deferred Threads posts between pipeline ticks (respects min interval).
         await env.JOB_QUEUE.send({ type: 'retry_social' } satisfies QueueJob);
-        // Keep copyright-free cover pool topped up without blocking the pipeline.
-        await env.JOB_QUEUE.send({ type: 'seed_covers', maxStore: 60 } satisfies QueueJob);
+        // Refill cover stock only when below threshold (avoid starving the news queue).
+        await env.JOB_QUEUE.send({ type: 'seed_covers' } satisfies QueueJob);
         await writeJobRun(env, 'scheduled_tick', 'queued_pipeline', {
           cron: controller.cron,
           mode,

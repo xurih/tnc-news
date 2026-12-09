@@ -1,5 +1,5 @@
 import { writeAudit, writeJobRun } from '../db/audit';
-import { createArticle, findByFingerprint, updateArticle } from '../db/articles';
+import { createArticle, findByFingerprint, requireArticle, updateArticle } from '../db/articles';
 import { bumpMetric } from '../db/metrics';
 import { getSetting, isEmergencyStopped, setSetting } from '../db/settings';
 import type { Env } from '../env';
@@ -98,12 +98,19 @@ export async function runPipeline(
     const maxAgeHours = Number(await getSetting(env, 'max_article_age_hours', '36')) || 36;
     const minSources = Number(await getSetting(env, 'min_sources_for_verify', '2')) || 2;
 
-    // Only process items in the same isolation lane; hard-cap items per run.
+    // Prefer OGDL / attribution primaries over headline_only and HTML chrome leftovers.
     const pending = await env.DB.prepare(
-      `SELECT * FROM source_items
-       WHERE status IN ('new', 'awaiting_ai') AND is_test = ?
-       ORDER BY CASE status WHEN 'awaiting_ai' THEN 0 ELSE 1 END,
-                COALESCE(published_at, fetched_at) DESC
+      `SELECT si.* FROM source_items si
+       LEFT JOIN sources s ON s.id = si.source_id
+       WHERE si.status IN ('new', 'awaiting_ai') AND si.is_test = ?
+       ORDER BY CASE si.status WHEN 'awaiting_ai' THEN 0 ELSE 1 END,
+                CASE COALESCE(s.reuse_policy, '')
+                  WHEN 'ogdl' THEN 0
+                  WHEN 'attribution_summary' THEN 1
+                  WHEN 'internal' THEN 2
+                  ELSE 3
+                END,
+                COALESCE(si.published_at, si.fetched_at) DESC
        LIMIT ?`,
     )
       .bind(mode === 'test' ? 1 : 0, budget.pipelineItemsPerRun)
@@ -340,6 +347,11 @@ export async function runPipeline(
       }
     }
 
+    // After new corroborating sources attach, publish drafts that were held earlier.
+    const released = await publishHeldDrafts(env, mode, minSources);
+    stats.published += released;
+    if (released) await bumpMetric(env, `${metricPrefix}published`, released);
+
     await env.DB.prepare(
       `UPDATE pipeline_runs SET status = ?, collected = ?, deduped = ?, edited = ?, published = ?,
        threads_posted = ?, failed = ?, detail_json = ?, finished_at = ? WHERE id = ?`,
@@ -361,6 +373,7 @@ export async function runPipeline(
           aiEdited: stats.aiEdited,
           templateEdited: stats.templateEdited,
           merged: stats.merged,
+          heldReleased: released,
           collectErrors: collect.errors,
         }),
         nowIso(),
@@ -390,4 +403,87 @@ export async function runPipeline(
     await writeJobRun(env, 'run_pipeline', 'failed', { runId, message });
     return { ok: false, runId, mode, error: message };
   }
+}
+
+/** Publish drafts that gained enough corroboration after later source ticks. */
+async function publishHeldDrafts(env: Env, mode: 'live' | 'test', minSources: number): Promise<number> {
+  if (mode === 'live') {
+    const masterOn = (await getSetting(env, 'auto_publish_master', 'false')) === 'true';
+    if (!masterOn) return 0;
+  }
+
+  const held = await env.DB.prepare(
+    `SELECT a.id AS article_id, e.id AS event_id, e.source_count, e.verification_status
+     FROM articles a
+     JOIN events e ON e.article_id = a.id
+     WHERE a.status IN ('draft', 'review')
+       AND a.is_test = ?
+       AND a.sensitive = 0
+     ORDER BY a.updated_at ASC
+     LIMIT 12`,
+  )
+    .bind(mode === 'test' ? 1 : 0)
+    .all<{
+      article_id: string;
+      event_id: string;
+      source_count: number;
+      verification_status: string;
+    }>();
+
+  let released = 0;
+  for (const row of held.results || []) {
+    const linked = await env.DB.prepare(
+      `SELECT DISTINCT es.source_id, s.reuse_policy
+       FROM event_sources es
+       JOIN sources s ON s.id = es.source_id
+       WHERE es.event_id = ?`,
+    )
+      .bind(row.event_id)
+      .all<{ source_id: string; reuse_policy: string | null }>();
+    const sources = linked.results || [];
+    const independent = [...new Set(sources.map((s) => s.source_id))];
+    const hasOgdl = sources.some((s) => s.reuse_policy === 'ogdl');
+    const primaryCount = sources.filter(
+      (s) =>
+        s.reuse_policy === 'ogdl' ||
+        s.reuse_policy === 'attribution_summary' ||
+        s.reuse_policy === 'internal',
+    ).length;
+    const canPublish =
+      hasOgdl || (independent.length >= minSources && primaryCount >= 1);
+    if (!canPublish) continue;
+
+    try {
+      const article = await requireArticle(env, row.article_id);
+      if (!article.content.includes('【來源】') || article.content.length < 80) continue;
+      await publishArticle(env, row.article_id);
+      await env.DB.prepare(
+        `UPDATE source_items SET status = 'published', updated_at = ? WHERE article_id = ? AND status = 'edited'`,
+      )
+        .bind(nowIso(), row.article_id)
+        .run();
+      await env.DB.prepare(
+        `UPDATE events SET verification_status = ?, source_count = ?, updated_at = ? WHERE id = ?`,
+      )
+        .bind(
+          independent.length >= minSources ? 'verified' : 'partial',
+          independent.length,
+          nowIso(),
+          row.event_id,
+        )
+        .run();
+      released += 1;
+      await writeJobRun(env, 'held_draft_released', 'published', {
+        articleId: row.article_id,
+        eventId: row.event_id,
+        sources: independent.length,
+      });
+    } catch (error) {
+      await writeJobRun(env, 'held_draft_release_failed', 'failed', {
+        articleId: row.article_id,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return released;
 }
