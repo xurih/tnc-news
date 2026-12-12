@@ -67,6 +67,15 @@ export async function getOpsSnapshot(env: Env): Promise<Record<string, unknown>>
     await getSetting(env, 'threads_min_interval_sec', '120'),
     120,
   );
+  const facebookUsed =
+    (await getSetting(env, 'facebook_posts_day', '')) === todayKey()
+      ? parseNumberSetting(await getSetting(env, 'facebook_posts_today', '0'), 0)
+      : 0;
+  const facebookLimit = parseNumberSetting(await getSetting(env, 'facebook_daily_limit', '50'), 50);
+  const facebookMinInterval = parseNumberSetting(
+    await getSetting(env, 'facebook_min_interval_sec', '120'),
+    120,
+  );
 
   return {
     today: {
@@ -79,6 +88,7 @@ export async function getOpsSnapshot(env: Env): Promise<Record<string, unknown>>
       published: metrics.published || 0,
       testPublished: metrics.test_published || 0,
       threadsPosted: metrics.threads_posted || 0,
+      facebookPosted: metrics.facebook_posted || 0,
       deduped: metrics.deduped || 0,
       failed: metrics.failed || 0,
       staleSkipped: metrics.stale_skipped || 0,
@@ -103,6 +113,10 @@ export async function getOpsSnapshot(env: Env): Promise<Record<string, unknown>>
       threadsLimit,
       threadsRemaining: Math.max(threadsLimit - threadsUsed, 0),
       threadsMinIntervalSec: threadsMinInterval,
+      facebookUsed,
+      facebookLimit,
+      facebookRemaining: Math.max(facebookLimit - facebookUsed, 0),
+      facebookMinIntervalSec: facebookMinInterval,
     },
     aiGateway: gateway,
     schedule: {

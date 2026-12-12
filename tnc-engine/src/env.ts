@@ -80,6 +80,7 @@ export interface PublicArticle {
 
 export type QueueJob =
   | { type: 'threads_publish'; articleId: string; socialPostId: string }
+  | { type: 'facebook_publish'; articleId: string; socialPostId: string }
   | { type: 'collect_sources'; mode?: 'live' | 'test' }
   | { type: 'run_pipeline'; mode?: 'live' | 'test' }
   | { type: 'retry_social' }

@@ -9,6 +9,9 @@
     "types": "wrangler types --include-runtime false",
     "check": "npm run types && tsc --noEmit",
     "test:threads": "node ./scripts/test-threads-post.mjs",
+    "test:facebook": "node ./scripts/test-facebook-post.mjs",
+    "test:facebook-caption": "node ./scripts/test-facebook-caption.mjs",
+    "test:facebook-isolation": "node ./scripts/test-facebook-isolation.mjs",
     "test:quota": "node ./scripts/test-quota-preflight.mjs"
   },
   "devDependencies": {

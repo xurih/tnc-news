@@ -21,8 +21,13 @@ import {
   isScheduledPublishEnabled,
   setSetting,
 } from './db/settings';
-import { listRetryableSocial, listSocialPosts } from './db/social';
+import { listRetryableSocial, listSocialPosts, listSocialPostsByPlatform } from './db/social';
 import { EngineError, type Env, type QueueJob } from './env';
+import {
+  deleteFacebookPost,
+  getFacebookAuthStatus,
+  publishPageFeedPost,
+} from './facebook';
 import { renderArticleHtml, renderNewsSitemap } from './html/article-page';
 import {
   errorResponse,
@@ -44,9 +49,10 @@ import {
   maybeRefillCoverStock,
   seedCoverStock,
 } from './services/cover-stock';
+import { runFacebookPublishJob } from './services/facebook-job';
 import { resolveCoverImage } from './services/media';
 import { runPipeline } from './services/pipeline';
-import { publishArticle } from './services/publish';
+import { enqueueFacebookPublish, publishArticle } from './services/publish';
 import {
   loadRunBudget,
   markCronPipelineStarted,
@@ -57,6 +63,9 @@ import { deleteThreadsMedia, publishTextPost } from './threads';
 
 const TEST_POST_TEXT =
   'TNC Engine Threads API connectivity test — posted by tnc-engine Worker (real API, not a mock).';
+
+const FACEBOOK_TEST_POST_TEXT =
+  'TNC Engine Facebook Page API connectivity test — posted by tnc-engine Worker (real API, not a mock).';
 
 function pathOf(url: URL): string {
   return url.pathname.replace(/\/+$/, '') || '/';
@@ -225,10 +234,17 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
         autoPublishMaster: await isAutoPublishMasterEnabled(env),
         pipelineTestMode: await isPipelineTestMode(env),
         autoThreadsEnabled: (await getSetting(env, 'auto_threads_enabled', 'true')) === 'true',
+        autoFacebookEnabled: (await getSetting(env, 'auto_facebook_enabled', 'false')) === 'true',
         threadsTokenConfigured: Boolean(env.THREADS_ACCESS_TOKEN?.trim()),
+        facebookConfigured: Boolean(
+          env.FACEBOOK_PAGE_ID?.trim() && env.FACEBOOK_PAGE_ACCESS_TOKEN?.trim(),
+        ),
         workersAiConfigured: Boolean(env.AI),
         instagramConnected: false,
-        facebookConnected: false,
+        facebookConnected: Boolean(
+          env.FACEBOOK_PAGE_ID?.trim() && env.FACEBOOK_PAGE_ACCESS_TOKEN?.trim(),
+        ),
+        facebookAuth: await getFacebookAuthStatus(env),
       },
       ops,
       recentSocial: social,
@@ -436,26 +452,98 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       throw new EngineError(404, 'social_not_found', 'Social post with external id not found.');
     }
     try {
+      if (target.platform === 'facebook') {
+        const deleted = await deleteFacebookPost(env, target.external_id);
+        await env.DB.prepare(
+          `UPDATE social_posts SET status = 'deleted', updated_at = ? WHERE id = ?`,
+        )
+          .bind(new Date().toISOString(), target.id)
+          .run();
+        return json({ ok: true, deleted: true, platform: 'facebook', result: deleted, mocked: false });
+      }
       const deleted = await deleteThreadsMedia(env, target.external_id);
       await env.DB.prepare(
         `UPDATE social_posts SET status = 'deleted', updated_at = ? WHERE id = ?`,
       )
         .bind(new Date().toISOString(), target.id)
         .run();
-      return json({ ok: true, deleted: true, result: deleted, mocked: false });
+      return json({ ok: true, deleted: true, platform: 'threads', result: deleted, mocked: false });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const manualDeleteUrl =
+        target.external_url ||
+        (target.platform === 'facebook'
+          ? `https://www.facebook.com/${target.external_id}`
+          : `https://www.threads.net/@twtnc/post/${target.external_id}`);
       return json({
         ok: false,
         deleted: false,
         error: message,
-        manualDeleteUrl: target.external_url || `https://www.threads.net/@twtnc/post/${target.external_id}`,
+        manualDeleteUrl,
       }, 502);
     }
   }
 
   if (request.method === 'GET' && path === '/v1/admin/social') {
+    const url = new URL(request.url);
+    const platform = url.searchParams.get('platform');
+    if (platform === 'facebook' || platform === 'threads') {
+      return json({ ok: true, posts: await listSocialPostsByPlatform(env, platform, 100) });
+    }
     return json({ ok: true, posts: await listSocialPosts(env, 100) });
+  }
+
+  if (request.method === 'GET' && path === '/v1/admin/social/facebook/status') {
+    const auth = await getFacebookAuthStatus(env);
+    return json({
+      ok: true,
+      auth,
+      autoFacebookEnabled: (await getSetting(env, 'auto_facebook_enabled', 'false')) === 'true',
+      dailyLimit: parseNumberSetting(await getSetting(env, 'facebook_daily_limit', '50'), 50),
+      postsToday:
+        (await getSetting(env, 'facebook_posts_day', '')) === new Date().toISOString().slice(0, 10)
+          ? parseNumberSetting(await getSetting(env, 'facebook_posts_today', '0'), 0)
+          : 0,
+      minIntervalSec: parseNumberSetting(
+        await getSetting(env, 'facebook_min_interval_sec', '120'),
+        120,
+      ),
+    });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/social/facebook/publish') {
+    const body = await readJsonBody<{ articleId?: string }>(request);
+    if (!body.articleId?.trim()) {
+      throw new EngineError(400, 'invalid_article_id', 'articleId is required.');
+    }
+    const result = await enqueueFacebookPublish(env, body.articleId.trim());
+    return json({ ok: true, ...result, mocked: false });
+  }
+
+  if (request.method === 'POST' && path === '/v1/admin/social/facebook/retry') {
+    const pending = await env.DB.prepare(
+      `SELECT id, article_id FROM social_posts
+       WHERE platform = 'facebook'
+         AND status IN ('pending', 'failed')
+         AND (next_retry_at IS NULL OR next_retry_at <= ?)
+         AND attempt_count < 5
+         AND external_id IS NULL
+       ORDER BY created_at ASC LIMIT 1`,
+    )
+      .bind(nowIso())
+      .all<{ id: string; article_id: string }>();
+    const rows = pending.results ?? [];
+    let queued = 0;
+    for (const row of rows) {
+      await env.JOB_QUEUE.send({
+        type: 'facebook_publish',
+        articleId: row.article_id,
+        socialPostId: row.id,
+      } satisfies QueueJob);
+      queued += 1;
+    }
+    await writeJobRun(env, 'facebook_retry_enqueue', 'queued', { queued });
+    return json({ ok: true, queued, socialPostIds: rows.map((r) => r.id) });
   }
 
   if (request.method === 'POST' && path === '/v1/admin/social/retry') {
@@ -481,8 +569,39 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       } satisfies QueueJob);
       queued += 1;
     }
-    await writeJobRun(env, 'threads_retry_enqueue', 'queued', { queued });
-    return json({ ok: true, queued, socialPostIds: rows.map((r) => r.id) });
+    // Also drain one Facebook retry independently (does not block Threads).
+    const fbPending = await env.DB.prepare(
+      `SELECT id, article_id FROM social_posts
+       WHERE platform = 'facebook'
+         AND status IN ('pending', 'failed')
+         AND (next_retry_at IS NULL OR next_retry_at <= ?)
+         AND attempt_count < 5
+         AND external_id IS NULL
+       ORDER BY created_at ASC LIMIT 1`,
+    )
+      .bind(nowIso())
+      .all<{ id: string; article_id: string }>();
+    const fbRows = fbPending.results ?? [];
+    let facebookQueued = 0;
+    for (const row of fbRows) {
+      await env.JOB_QUEUE.send({
+        type: 'facebook_publish',
+        articleId: row.article_id,
+        socialPostId: row.id,
+      } satisfies QueueJob);
+      facebookQueued += 1;
+    }
+    await writeJobRun(env, 'social_retry_enqueue', 'queued', {
+      threadsQueued: queued,
+      facebookQueued,
+    });
+    return json({
+      ok: true,
+      queued,
+      facebookQueued,
+      socialPostIds: rows.map((r) => r.id),
+      facebookSocialPostIds: fbRows.map((r) => r.id),
+    });
   }
 
   if (request.method === 'GET' && path === '/v1/admin/sources') {
@@ -578,6 +697,7 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       'emergency_stop',
       'scheduled_publish_enabled',
       'auto_threads_enabled',
+      'auto_facebook_enabled',
       'auto_collect_enabled',
       'auto_publish_master',
       'pipeline_test_mode',
@@ -590,9 +710,11 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       } else if (
         [
           'threads_daily_limit',
+          'facebook_daily_limit',
           'ai_daily_limit',
           'collect_interval_minutes',
           'threads_min_interval_sec',
+          'facebook_min_interval_sec',
           'ai_daily_cost_limit_usd',
           'workers_ai_daily_neuron_limit',
           'max_article_age_hours',
@@ -655,6 +777,47 @@ async function handleLegacyThreads(request: Request, env: Env, path: string): Pr
   return null;
 }
 
+async function handleFacebookRoutes(request: Request, env: Env, path: string): Promise<Response | null> {
+  if (request.method === 'POST' && path === '/v1/facebook/test') {
+    assertAdminAuthorized(request, env);
+    const result = await publishPageFeedPost(env, FACEBOOK_TEST_POST_TEXT);
+    return json({ ok: true, mode: 'live', mocked: false, result });
+  }
+  if (request.method === 'POST' && path === '/v1/facebook/publish') {
+    assertAdminAuthorized(request, env);
+    const body = await readJsonBody<{ text?: string; link?: string }>(request);
+    if (typeof body.text !== 'string') {
+      throw new EngineError(400, 'invalid_text', 'JSON body must include string field "text".');
+    }
+    const result = await publishPageFeedPost(env, body.text, body.link);
+    return json({ ok: true, mode: 'live', mocked: false, result });
+  }
+  if (request.method === 'GET' && path === '/v1/facebook/status') {
+    assertAdminAuthorized(request, env);
+    return json({ ok: true, auth: await getFacebookAuthStatus(env) });
+  }
+  if (request.method === 'DELETE' && path.startsWith('/v1/facebook/posts/')) {
+    assertAdminAuthorized(request, env);
+    const postId = decodeURIComponent(path.slice('/v1/facebook/posts/'.length));
+    try {
+      const result = await deleteFacebookPost(env, postId);
+      return json({ ok: true, mocked: false, result });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return json(
+        {
+          ok: false,
+          deleted: false,
+          error: message,
+          manualDeleteUrl: `https://www.facebook.com/${postId}`,
+        },
+        502,
+      );
+    }
+  }
+  return null;
+}
+
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     try {
@@ -675,6 +838,10 @@ export default {
             pipelineTestMode: await isPipelineTestMode(env),
             emergencyStop: await isEmergencyStopped(env),
             threadsTokenConfigured: Boolean(env.THREADS_ACCESS_TOKEN?.trim()),
+            facebookConfigured: Boolean(
+              env.FACEBOOK_PAGE_ID?.trim() && env.FACEBOOK_PAGE_ACCESS_TOKEN?.trim(),
+            ),
+            autoFacebookEnabled: (await getSetting(env, 'auto_facebook_enabled', 'false')) === 'true',
             adminTokenConfigured: Boolean(env.ENGINE_ADMIN_TOKEN?.trim()),
             workersAiConfigured: Boolean(env.AI),
             workersAiEnabled:
@@ -699,6 +866,9 @@ export default {
 
       const threadsRes = await handleLegacyThreads(request, env, path);
       if (threadsRes) return withCors(threadsRes, request);
+
+      const facebookRes = await handleFacebookRoutes(request, env, path);
+      if (facebookRes) return withCors(facebookRes, request);
 
       if (env.ASSETS && (path === '/newsroom' || path.startsWith('/newsroom/'))) {
         const assetPath = path === '/newsroom' ? '/newsroom/index.html' : path;
@@ -738,11 +908,18 @@ export default {
         const job = message.body;
         if (job.type === 'threads_publish') {
           await runThreadsPublishJob(env, job.articleId, job.socialPostId);
+        } else if (job.type === 'facebook_publish') {
+          // Facebook failures are swallowed inside the job — never fail website/Threads.
+          await runFacebookPublishJob(env, job.articleId, job.socialPostId);
         } else if (job.type === 'retry_social') {
-          const pending = await listRetryableSocial(env);
+          const threadsPending = await listRetryableSocial(env, 'threads');
           // Process one Threads post per retry tick so min-interval soft-defer can work.
-          for (const item of pending.slice(0, 1)) {
+          for (const item of threadsPending.slice(0, 1)) {
             await runThreadsPublishJob(env, item.article_id, item.id);
+          }
+          const facebookPending = await listRetryableSocial(env, 'facebook');
+          for (const item of facebookPending.slice(0, 1)) {
+            await runFacebookPublishJob(env, item.article_id, item.id);
           }
         } else if (job.type === 'collect_sources' || job.type === 'run_pipeline') {
           const mode = job.mode || ((await isPipelineTestMode(env)) ? 'test' : 'live');

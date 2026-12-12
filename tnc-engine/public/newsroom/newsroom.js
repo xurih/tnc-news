@@ -62,9 +62,11 @@
         <div class="card"><h3>模板編輯</h3><div class="value">${today.templateEdited || 0}</div></div>
         <div class="card"><h3>正式發布</h3><div class="value">${today.published || 0}</div></div>
         <div class="card"><h3>Threads 發文</h3><div class="value">${today.threadsPosted || 0}</div></div>
+        <div class="card"><h3>Facebook 發文</h3><div class="value">${today.facebookPosted || 0}</div></div>
         <div class="card"><h3>重複攔截</h3><div class="value">${today.deduped || 0}</div></div>
         <div class="card"><h3>AI Neurons／成本</h3><div class="value" style="font-size:.95rem">${Number(quotas.aiNeuronsRemaining ?? 0).toFixed(0)} · $${Number(quotas.aiCostUsdToday ?? 0).toFixed(4)}（${quotas.freeOnlyMode ? 'FREE' : 'PAID OK'}）</div></div>
         <div class="card"><h3>Threads 剩餘</h3><div class="value">${quotas.threadsRemaining ?? '—'}</div></div>
+        <div class="card"><h3>Facebook 剩餘</h3><div class="value">${quotas.facebookRemaining ?? '—'}</div></div>
         <div class="card"><h3>下次執行</h3><div class="value" style="font-size:.95rem">${esc(schedule.nextPipelineAt || '未排程')}</div></div>
       </div>
       <div class="card">
@@ -76,7 +78,7 @@
         <div class="channel live"><strong>Threads</strong><div class="state">${o.threadsTokenConfigured ? '已連線（官方 API）' : '未設定 Token'}</div></div>
         <div class="channel ${o.workersAiConfigured ? 'live' : ''}"><strong>Workers AI</strong><div class="state">${o.workersAiConfigured ? '已綁定' : '未綁定'}</div></div>
         <div class="channel"><strong>Instagram</strong><div class="state">預留架構 · 未授權，顯示未連線</div></div>
-        <div class="channel"><strong>Facebook</strong><div class="state">預留架構 · 未授權，顯示未連線</div></div>
+        <div class="channel ${(o.facebookAuth && o.facebookAuth.ok) || o.facebookConnected ? 'live' : ''}"><strong>Facebook</strong><div class="state">${facebookAuthLabel(o)}</div></div>
       </div>
       <div class="card">
         <h3>來源健康狀態</h3>
@@ -95,14 +97,23 @@
       </div>`;
   }
 
+  function facebookAuthLabel(o) {
+    const auth = o.facebookAuth;
+    if (auth?.ok) return `已授權 · ${auth.pageName || auth.pageId || 'Page'}${o.autoFacebookEnabled ? ' · 自動發文 ON' : ' · 自動發文 OFF'}`;
+    if (auth?.configured) return `已設定但驗證失敗 · ${auth.error || '請檢查 Token'}`;
+    if (o.facebookConnected || o.facebookConfigured) return 'Secrets 已設定 · 待驗證';
+    return '未授權 · 尚未設定 FACEBOOK_PAGE_* Secrets';
+  }
+
   function renderSocialTable(posts) {
     if (!posts.length) return '<div class="empty">尚無社群發布紀錄</div>';
-    return `<table><thead><tr><th>平台</th><th>狀態</th><th>文章</th><th>外部 ID</th><th>更新</th></tr></thead><tbody>
+    return `<table><thead><tr><th>平台</th><th>狀態</th><th>文章</th><th>外部 ID</th><th>錯誤</th><th>更新</th></tr></thead><tbody>
       ${posts.map((p) => `<tr>
         <td>${esc(p.platform)}</td>
         <td><span class="pill ${esc(p.status)}">${esc(p.status)}</span></td>
         <td>${esc(p.article_id)}</td>
         <td>${esc(p.external_id || '—')}</td>
+        <td>${esc(p.error_message || '—')}</td>
         <td>${esc(p.updated_at || '')}</td>
       </tr>`).join('')}
     </tbody></table>`;
@@ -182,7 +193,7 @@
       btn.onclick = async () => {
         try {
           const result = await api(`/v1/admin/articles/${btn.dataset.publish}/publish`, { method: 'PATCH', body: '{}' });
-          alert(`已發布\nURL: ${result.article.url}\nThreads queued: ${result.threadsQueued}`);
+          alert(`已發布\nURL: ${result.article.url}\nThreads queued: ${result.threadsQueued}\nFacebook queued: ${result.facebookQueued}`);
           await renderArticles();
         } catch (e) {
           alert(e.message);
@@ -416,15 +427,99 @@
   }
 
   async function renderSocial() {
-    const data = await api('/v1/admin/social');
-    viewEl.innerHTML = `<div class="card"><h3>社群發布</h3>
-      <div class="channels" style="margin-bottom:16px">
+    const [data, fbStatus, articlesData] = await Promise.all([
+      api('/v1/admin/social'),
+      api('/v1/admin/social/facebook/status'),
+      api('/v1/admin/articles?status=published&includeTest=0'),
+    ]);
+    const auth = fbStatus.auth || {};
+    const fbPosts = (data.posts || []).filter((p) => p.platform === 'facebook');
+    const otherPosts = (data.posts || []).filter((p) => p.platform !== 'facebook');
+    const published = (articlesData.articles || []).slice(0, 30);
+
+    viewEl.innerHTML = `<div class="card stack">
+      <h3>社群發布</h3>
+      <div class="channels">
         <div class="channel live"><strong>Threads @twtnc</strong><div class="state">官方 API · 真實發文</div></div>
         <div class="channel"><strong>Instagram</strong><div class="state">未授權 · 顯示未連線</div></div>
-        <div class="channel"><strong>Facebook</strong><div class="state">未授權 · 顯示未連線</div></div>
+        <div class="channel ${auth.ok ? 'live' : ''}"><strong>Facebook 粉絲專頁</strong>
+          <div class="state">${auth.ok ? `已授權 · ${esc(auth.pageName || auth.pageId || '')}` : esc(auth.error || '未授權')}</div>
+        </div>
       </div>
-      ${renderSocialTable(data.posts || [])}
+      <div class="notice">
+        Facebook 自動發文預設關閉。Secrets：FACEBOOK_PAGE_ID、FACEBOOK_PAGE_ACCESS_TOKEN（僅 Worker，不進前端／Git）。
+        今日 ${fbStatus.postsToday ?? 0}／${fbStatus.dailyLimit ?? 50} · 間隔 ${fbStatus.minIntervalSec ?? 120}s · 自動發文 ${fbStatus.autoFacebookEnabled ? 'ON' : 'OFF'}
+      </div>
+      <div class="row">
+        <button class="btn btn-secondary" id="fb-check">檢查授權狀態</button>
+        <button class="btn btn-primary" id="fb-test">測試發文</button>
+        <button class="btn btn-secondary" id="fb-retry">失敗補發（Facebook）</button>
+      </div>
+      <div class="row">
+        <div class="field" style="flex:1">
+          <label>手動發布文章至 Facebook</label>
+          <select id="fb-article">
+            <option value="">選擇已發布文章…</option>
+            ${published.map((a) => `<option value="${esc(a.id)}">${esc(a.title)}</option>`).join('')}
+          </select>
+        </div>
+        <button class="btn btn-primary" id="fb-manual" style="align-self:end">手動發布</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Facebook 發布紀錄</h3>
+      ${renderSocialTable(fbPosts)}
+    </div>
+    <div class="card">
+      <h3>其他社群紀錄</h3>
+      ${renderSocialTable(otherPosts)}
     </div>`;
+
+    $('fb-check').onclick = async () => {
+      try {
+        const status = await api('/v1/facebook/status');
+        alert(status.auth?.ok
+          ? `授權成功\nPage: ${status.auth.pageName || ''}\nID: ${status.auth.pageId || ''}`
+          : `授權失敗\n${status.auth?.error || 'unknown'}`);
+        await renderSocial();
+      } catch (e) {
+        alert(e.message);
+      }
+    };
+    $('fb-test').onclick = async () => {
+      if (!confirm('將對粉絲專頁發送一則真實測試貼文，確定？')) return;
+      try {
+        const result = await api('/v1/facebook/test', { method: 'POST', body: '{}' });
+        alert(`測試發文成功\nPost ID: ${result.result?.postId || ''}\n${result.result?.permalink || ''}`);
+        await renderSocial();
+      } catch (e) {
+        alert(`測試發文失敗：${e.message}`);
+      }
+    };
+    $('fb-retry').onclick = async () => {
+      try {
+        const result = await api('/v1/admin/social/facebook/retry', { method: 'POST', body: '{}' });
+        alert(`已排隊補發：${result.queued || 0}`);
+        await renderSocial();
+      } catch (e) {
+        alert(e.message);
+      }
+    };
+    $('fb-manual').onclick = async () => {
+      const articleId = $('fb-article').value;
+      if (!articleId) { alert('請先選擇文章'); return; }
+      try {
+        const result = await api('/v1/admin/social/facebook/publish', {
+          method: 'POST',
+          body: JSON.stringify({ articleId }),
+        });
+        if (result.alreadyPosted) alert(`此文章已發布過 Facebook（Post 已存在，已防重複）\n${result.socialPostId}`);
+        else alert(`已排隊手動發布\n${result.socialPostId}`);
+        await renderSocial();
+      } catch (e) {
+        alert(e.message);
+      }
+    };
   }
 
   async function renderAutomation() {
@@ -438,7 +533,10 @@
       <label><input type="checkbox" id="master" ${map.auto_publish_master === 'true' ? 'checked' : ''}/> 自動發布總開關</label>
       <label><input type="checkbox" id="sched" ${map.scheduled_publish_enabled === 'true' ? 'checked' : ''}/> 啟用定時自動發布</label>
       <label><input type="checkbox" id="auto-threads" ${map.auto_threads_enabled !== 'false' ? 'checked' : ''}/> 官網發布後自動建立 Threads 任務</label>
+      <label><input type="checkbox" id="auto-facebook" ${map.auto_facebook_enabled === 'true' ? 'checked' : ''}/> 官網發布後自動同步 Facebook（預設關閉；僅啟用後的新文章）</label>
       <div class="field"><label>Threads 每日額度</label><input id="quota" type="number" value="${esc(map.threads_daily_limit || '50')}" /></div>
+      <div class="field"><label>Facebook 每日額度</label><input id="fb-quota" type="number" value="${esc(map.facebook_daily_limit || '50')}" /></div>
+      <div class="field"><label>Facebook 最短間隔（秒）</label><input id="fb-interval" type="number" value="${esc(map.facebook_min_interval_sec || '120')}" /></div>
       <div class="field"><label>AI 每日額度</label><input id="ai-quota" type="number" value="${esc(map.ai_daily_limit || '200')}" /></div>
       <button class="btn btn-primary" id="save-auto">儲存</button>
     </div>`;
@@ -451,7 +549,10 @@
           auto_publish_master: $('master').checked,
           scheduled_publish_enabled: $('sched').checked,
           auto_threads_enabled: $('auto-threads').checked,
+          auto_facebook_enabled: $('auto-facebook').checked,
           threads_daily_limit: Number($('quota').value || 50),
+          facebook_daily_limit: Number($('fb-quota').value || 50),
+          facebook_min_interval_sec: Number($('fb-interval').value || 120),
           ai_daily_limit: Number($('ai-quota').value || 200),
         }),
       });
@@ -476,7 +577,7 @@
     setStopBadge(data.overview.emergencyStop);
     viewEl.innerHTML = `<div class="card stack">
       <h3>緊急停止開關</h3>
-      <p class="muted">啟用後將阻擋新聞發布與 Threads 發文任務。</p>
+      <p class="muted">啟用後將阻擋新聞發布、Threads 與 Facebook 發文任務。</p>
       <div class="notice">目前狀態：${data.overview.emergencyStop ? '已緊急停止' : '正常運作'}</div>
       <div class="row">
         <button class="btn btn-danger" id="stop-on">啟用緊急停止</button>

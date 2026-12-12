@@ -29,6 +29,11 @@ export async function isAutoThreadsEnabled(env: Env): Promise<boolean> {
   return (await getSetting(env, 'auto_threads_enabled', 'true')) === 'true';
 }
 
+/** Default OFF — admin enables after Facebook test posts succeed. */
+export async function isAutoFacebookEnabled(env: Env): Promise<boolean> {
+  return (await getSetting(env, 'auto_facebook_enabled', 'false')) === 'true';
+}
+
 export async function isAutoCollectEnabled(env: Env): Promise<boolean> {
   return (await getSetting(env, 'auto_collect_enabled', 'false')) === 'true';
 }
