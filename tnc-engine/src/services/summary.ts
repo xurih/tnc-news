@@ -14,3 +14,21 @@ export function buildThreadsCaption(article: ArticleRecord, articleUrl: string):
   const body = `${titleLine}\n\n${summary}\n\n${url}\n${handle}`;
   return body.length <= 500 ? body : `${titleLine}\n\n${url}\n${handle}`.slice(0, 500);
 }
+
+/**
+ * Facebook Page feed caption from existing article fields only (no AI).
+ * Includes title, excerpt, source attribution, and the official article URL.
+ */
+export function buildFacebookCaption(article: ArticleRecord, articleUrl: string): string {
+  const title = article.title.trim();
+  const summary = (article.excerpt || '').replace(/\s+/g, ' ').trim();
+  const source = (article.source_name || '').trim();
+  const url = articleUrl.trim();
+
+  const lines = [title];
+  if (summary) lines.push('', summary);
+  if (source) lines.push('', `消息來源：${source}`);
+  if (url) lines.push('', url);
+  lines.push('', '— TNC NEWS');
+  return lines.join('\n').trim();
+}

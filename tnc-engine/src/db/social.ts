@@ -38,17 +38,18 @@ export async function listSocialPosts(env: Env, limit = 50): Promise<SocialPostR
   return res.results ?? [];
 }
 
-export async function ensureThreadsJob(
+async function ensureSocialJob(
   env: Env,
   articleId: string,
+  platform: 'threads' | 'facebook',
   payloadText: string,
 ): Promise<SocialPostRecord> {
-  const existing = await getSocialPost(env, articleId, 'threads');
+  const existing = await getSocialPost(env, articleId, platform);
   if (existing && (existing.status === 'posted' || existing.status === 'pending')) {
     return existing;
   }
 
-  const dedupeKey = `threads:${articleId}`;
+  const dedupeKey = `${platform}:${articleId}`;
   const ts = nowIso();
 
   if (existing) {
@@ -58,7 +59,7 @@ export async function ensureThreadsJob(
     )
       .bind(payloadText, ts, existing.id)
       .run();
-    return (await getSocialPost(env, articleId, 'threads'))!;
+    return (await getSocialPost(env, articleId, platform))!;
   }
 
   const id = newId('soc');
@@ -67,17 +68,33 @@ export async function ensureThreadsJob(
       `INSERT INTO social_posts (
         id, article_id, platform, status, external_id, external_url, payload_text,
         error_message, attempt_count, dedupe_key, next_retry_at, created_at, updated_at
-      ) VALUES (?, ?, 'threads', 'pending', NULL, NULL, ?, NULL, 0, ?, NULL, ?, ?)`,
+      ) VALUES (?, ?, ?, 'pending', NULL, NULL, ?, NULL, 0, ?, NULL, ?, ?)`,
     )
-      .bind(id, articleId, payloadText, dedupeKey, ts, ts)
+      .bind(id, articleId, platform, payloadText, dedupeKey, ts, ts)
       .run();
   } catch (error) {
-    const again = await getSocialPost(env, articleId, 'threads');
+    const again = await getSocialPost(env, articleId, platform);
     if (again) return again;
     throw error;
   }
 
-  return (await getSocialPost(env, articleId, 'threads'))!;
+  return (await getSocialPost(env, articleId, platform))!;
+}
+
+export async function ensureThreadsJob(
+  env: Env,
+  articleId: string,
+  payloadText: string,
+): Promise<SocialPostRecord> {
+  return ensureSocialJob(env, articleId, 'threads', payloadText);
+}
+
+export async function ensureFacebookJob(
+  env: Env,
+  articleId: string,
+  payloadText: string,
+): Promise<SocialPostRecord> {
+  return ensureSocialJob(env, articleId, 'facebook', payloadText);
 }
 
 export async function markSocialPosted(
@@ -110,10 +127,28 @@ export async function markSocialFailed(env: Env, id: string, message: string): P
     .run();
 }
 
-export async function listRetryableSocial(env: Env): Promise<SocialPostRecord[]> {
+export async function listRetryableSocial(
+  env: Env,
+  platform?: 'threads' | 'facebook',
+): Promise<SocialPostRecord[]> {
+  if (platform) {
+    const res = await env.DB.prepare(
+      `SELECT * FROM social_posts
+       WHERE platform = ?
+         AND status IN ('failed', 'pending')
+         AND (next_retry_at IS NULL OR next_retry_at <= ?)
+         AND attempt_count < 5
+         AND external_id IS NULL
+       ORDER BY updated_at ASC LIMIT 20`,
+    )
+      .bind(platform, nowIso())
+      .all<SocialPostRecord>();
+    return res.results ?? [];
+  }
+
   const res = await env.DB.prepare(
     `SELECT * FROM social_posts
-     WHERE platform = 'threads'
+     WHERE platform IN ('threads', 'facebook')
        AND status IN ('failed', 'pending')
        AND (next_retry_at IS NULL OR next_retry_at <= ?)
        AND attempt_count < 5
@@ -121,6 +156,19 @@ export async function listRetryableSocial(env: Env): Promise<SocialPostRecord[]>
      ORDER BY updated_at ASC LIMIT 20`,
   )
     .bind(nowIso())
+    .all<SocialPostRecord>();
+  return res.results ?? [];
+}
+
+export async function listSocialPostsByPlatform(
+  env: Env,
+  platform: string,
+  limit = 50,
+): Promise<SocialPostRecord[]> {
+  const res = await env.DB.prepare(
+    `SELECT * FROM social_posts WHERE platform = ? ORDER BY created_at DESC LIMIT ?`,
+  )
+    .bind(platform, limit)
     .all<SocialPostRecord>();
   return res.results ?? [];
 }

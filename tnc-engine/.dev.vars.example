@@ -4,6 +4,10 @@ ENGINE_ADMIN_TOKEN=
 # Optional override; leave empty to resolve via Threads /me
 THREADS_USER_ID=
 
+# Facebook Page Graph API (Page ID + Page Access Token). Never commit real values.
+FACEBOOK_PAGE_ID=
+FACEBOOK_PAGE_ACCESS_TOKEN=
+
 # Optional AI provider secrets — enable only after terms/eligibility confirmed.
 # Do not use multiple accounts/keys to bypass provider limits.
 GROQ_API_KEY=

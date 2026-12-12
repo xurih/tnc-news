@@ -10,6 +10,10 @@ declare namespace Cloudflare {
     ENGINE_ADMIN_TOKEN?: string;
     THREADS_USER_ID?: string;
 
+    /** Facebook Page Graph API (never commit values). */
+    FACEBOOK_PAGE_ID?: string;
+    FACEBOOK_PAGE_ACCESS_TOKEN?: string;
+
     /** Optional multi-provider AI gateway secrets (never commit values). */
     GROQ_API_KEY?: string;
     NVIDIA_API_KEY?: string;
